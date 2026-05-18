@@ -5,8 +5,8 @@ import (
 	"io"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	codes "google.golang.org/grpc/codes"
+	status "google.golang.org/grpc/status"
 )
 
 // MockSSClient — моковая реализация SSClient для тестов.
@@ -54,14 +54,12 @@ func (m *MockSSClient) PutObj(ctx context.Context, opts ...grpc.CallOption) (SS_
 
 func (m *MockSSClient) GetObj(ctx context.Context, in *GetObjReq, opts ...grpc.CallOption) (SS_GetObjClient, error) {
 	data, exists := m.storage[in.Key]
-	if !exists {
-		// Возвращаем 404 через status.Error
-		return nil, status.Errorf(codes.NotFound, "object with key %d not found", in.Key)
-	}
+	// Стрим всегда возвращается успешно, ошибка приходит при Recv()
 	return &mockGetObjClient{
 		data:     data,
 		key:      in.Key,
 		ctx:      ctx,
+		exists:   exists,
 		sentSize: false,
 	}, nil
 }
@@ -102,20 +100,28 @@ type mockGetObjClient struct {
 	data     []byte
 	key      uint64
 	ctx      context.Context
+	exists   bool
 	sentSize bool
 	grpc.ClientStream
 }
 
 func (c *mockGetObjClient) Recv() (*GetObjResp, error) {
+	// Ошибка NotFound возвращается именно на этапе чтения из стрима
+	if !c.exists {
+		return nil, status.Errorf(codes.NotFound, "object with key %d not found", c.key)
+	}
+
 	if !c.sentSize {
 		c.sentSize = true
 		return &GetObjResp{Data: &GetObjResp_Size{Size: uint64(len(c.data))}}, nil
 	}
+
 	if len(c.data) > 0 {
 		chunk := c.data
-		c.data = nil // отправляем данные один раз
+		c.data = nil // отправляем один раз
 		return &GetObjResp{Data: &GetObjResp_Chunk{Chunk: chunk}}, nil
 	}
+
 	return nil, io.EOF
 }
 

@@ -50,7 +50,7 @@ type Task struct {
 	Server    *HaystackServer
 }
 
-/* Naive implementation of parsing task name from uri, change */
+/* Naive implementation of parsing task name from uri, change in future */
 func GetTaskType(r *http.Request) TaskType {
 	path := parseObjectPath(r.URL.Path)
 	if path != "" {
@@ -110,6 +110,9 @@ func PutTask(task *Task, w http.ResponseWriter, r *http.Request) {
 		return
 	case api.ErrSignMismatch:
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	case api.ErrTimeTooSkewed:
+		w.WriteHeader(http.StatusRequestTimeout)
 		return
 	}
 
@@ -177,6 +180,9 @@ func GetTask(task *Task, w http.ResponseWriter, r *http.Request) {
 		return
 	case api.ErrSignMismatch:
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	case api.ErrTimeTooSkewed:
+		w.WriteHeader(http.StatusRequestTimeout)
 		return
 	}
 
@@ -248,6 +254,9 @@ func DeleteTask(task *Task, w http.ResponseWriter, r *http.Request) {
 	case api.ErrSignMismatch:
 		w.WriteHeader(http.StatusUnauthorized)
 		return
+	case api.ErrTimeTooSkewed:
+		w.WriteHeader(http.StatusRequestTimeout)
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), ResponseTout)
@@ -314,6 +323,9 @@ func ListTask(task *Task, w http.ResponseWriter, r *http.Request) {
 		return
 	case api.ErrSignMismatch:
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	case api.ErrTimeTooSkewed:
+		w.WriteHeader(http.StatusRequestTimeout)
 		return
 	}
 

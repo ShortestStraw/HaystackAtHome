@@ -1,0 +1,156 @@
+version: '3.8'
+
+services:
+  # 🗄️ Storage Service 1
+  ss1:
+    image: haystack
+    container_name: haystack-ss-1
+    # ⚠️ Замените флаги на те, что принимает ваш бинарник ss
+    command:  |
+      /bin/bash -c "
+      cat > config.toml << EOF
+      log_level = 2
+
+      # log_path: path to log file. Empty string means stdout.
+      log_path = \"/var/log/haystack/ss.log\"
+
+      [server]
+      # address: host:port for the gRPC listener.
+      address = \"0.0.0.0:50051\"
+
+      # prometheus: host:port for /metrics http endpoint. If not specified then metrics are not exported
+      prometheus = \"0.0.0.0:55551\"
+
+      [service]
+      # vol_num: number of volumes to work with. Can be increase on restart, but must be descrease to prevent data loss
+      vol_num = 20
+
+      # mem_limit: memory_limit for in memory object mapping table in KiB
+      mem_limit = 1048576 # 1024 * 1024 KiBs = 1 GiB
+
+      uid = 1234567890
+
+      # vol_max_size: maximum size of a single volume file, in bytes.
+      # Default: 107374182400 (100 GiB)
+      vol_max_size = 107374182400
+
+      [storage]
+      # root_dir: directory that holds volume files and the index.
+      root_dir = \"/var/lib/haystack/ss/alpha\"
+
+      # checksumming: validate CRC64 on reads and compute it on writes.
+      checksumming = true
+
+      # buffering: buffer writes before syncing (not implemented yet).
+      buffering = 0
+      EOF
+      mkdir -p /var/lib/haystack/ss/alpha
+      ss -config ./config.toml -log-level 3
+      "
+    networks:
+      - haystack-net
+    ports:
+      - "50051:50051" # gRPC порт (можно убрать в продакшене)
+    restart: unless-stopped
+
+  # 🗄️ Storage Service 2
+  ss2:
+    image: haystack
+    container_name: haystack-ss-2
+    command:  |
+      /bin/bash -c "
+      cat > config.toml << EOF
+      log_level = 2
+
+      # log_path: path to log file. Empty string means stdout.
+      log_path = \"/var/log/haystack/ss.log\"
+
+      [server]
+      # address: host:port for the gRPC listener.
+      address = \"0.0.0.0:50052\"
+
+      # prometheus: host:port for /metrics http endpoint. If not specified then metrics are not exported
+      prometheus = \"0.0.0.0:55552\"
+
+      [service]
+      # vol_num: number of volumes to work with. Can be increase on restart, but must be descrease to prevent data loss
+      vol_num = 20
+
+      # mem_limit: memory_limit for in memory object mapping table in KiB
+      mem_limit = 1048576 # 1024 * 1024 KiBs = 1 GiB
+
+      uid = 1234567890
+
+      # vol_max_size: maximum size of a single volume file, in bytes.
+      # Default: 107374182400 (100 GiB)
+      vol_max_size = 107374182400
+
+      [storage]
+      # root_dir: directory that holds volume files and the index.
+      root_dir = \"/var/lib/haystack/ss/beta\"
+
+      # checksumming: validate CRC64 on reads and compute it on writes.
+      checksumming = true
+
+      # buffering: buffer writes before syncing (not implemented yet).
+      buffering = 0
+      EOF
+      mkdir -p /var/lib/haystack/ss/beta
+      ss -config ./config.toml -log-level 3
+      "
+    networks:
+      - haystack-net
+    ports:
+      - "50052:50052"
+    restart: unless-stopped
+
+  # 🌐 Gateway Service 1
+  gw1:
+    image: haystack
+    container_name: haystack-gw-1
+    command:  |
+      /bin/bash -c "
+      cat > config.toml << EOF
+      # SS endpoints
+      [SS]
+      [SS.alpha]
+      endpoint = \"ss1:50051\"
+
+
+      [SS.beta]
+      endpoint = \"ss2:50052\"
+
+
+      # API gateway endpoints
+      [GW]
+      [GW.alpha]
+      endpoint = \"0.0.0.0:8080\"
+      EOF
+      gw -config ./config.toml -log-level 3 -name alpha
+      "
+    ports:
+      - "8080:8080" # HTTP порт для клиентов
+    depends_on:
+      - ss1
+      - ss2
+    networks:
+      - haystack-net
+    restart: unless-stopped
+
+  # 🌐 Gateway Service 2
+  # gw2:
+  #   image: haystack
+  #   container_name: haystack-gw-2
+  #   command: ["./gw", "--listen", ":8081", "--ss-nodes", "ss1:50051,ss2:50052"]
+  #   ports:
+  #     - "8081:8081"
+  #   depends_on:
+  #     - ss1
+  #     - ss2
+  #   networks:
+  #     - haystack-net
+  #   restart: unless-stopped
+
+networks:
+  haystack-net:
+    driver: bridge

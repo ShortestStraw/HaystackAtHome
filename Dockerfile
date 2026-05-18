@@ -20,3 +20,5 @@ COPY . .
 
 # Ensure generated gRPC code is up-to-date
 RUN make build
+
+RUN make install

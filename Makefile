@@ -63,3 +63,9 @@ bench-storage:
 
 bench-scanner:
 	go test -timeout 600s -bench=BenchmarkScanner -run='^$$' -v ./internal/ss/storage/needle/
+
+install:
+	cp $(BIN_DIR)/* /usr/bin/
+
+build-image:
+	docker build -t haystack:latest ./
