@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"HaystackAtHome/internal/ss/models"
@@ -12,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 )
 
 type collected map[string][]metricdata.DataPoint[int64]
@@ -126,5 +128,26 @@ func TestServiceMetrics(t *testing.T) {
 	_, hists = collectInt64(t, reader)
 	if c := hists["haystack.compaction.duration"].DataPoints[0].Count; c != 1 {
 		t.Errorf("compaction runs after rejected call = %d, want 1", c)
+	}
+
+	// a cancelled run is a failure with a meaningful error.type
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.CompactVolume(cctx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CompactVolume with cancelled ctx: %v, want context.Canceled", err)
+	}
+	_, hists = collectInt64(t, reader)
+	var failed *metricdata.HistogramDataPoint[float64]
+	for i := range hists["haystack.compaction.duration"].DataPoints {
+		dp := &hists["haystack.compaction.duration"].DataPoints[i]
+		if v, _ := dp.Attributes.Value(telemetry.AttrCompactionOutcome); v.AsString() == "failure" {
+			failed = dp
+		}
+	}
+	if failed == nil || failed.Count != 1 {
+		t.Fatalf("no failed compaction run recorded: %+v", hists["haystack.compaction.duration"].DataPoints)
+	}
+	if v, _ := failed.Attributes.Value(semconv.ErrorTypeKey); v.AsString() != "context.Canceled" {
+		t.Errorf("error.type of cancelled compaction = %q, want context.Canceled", v.AsString())
 	}
 }

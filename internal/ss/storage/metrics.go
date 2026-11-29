@@ -130,25 +130,12 @@ func (stor *Storage) metricsReadBytesCounter(volKey uint64) counter {
 	return stor.ioCounter(volKey, semconv.DiskIODirectionRead)
 }
 
-// errorType is a low cardinality error.type value: the Go type of the innermost
-// typed error (e.g. *fs.PathError, *models.ErrObjCSMismatch).
-func errorType(err error) string {
-	for {
-		next := errors.Unwrap(err)
-		if next == nil {
-			break
-		}
-		err = next
-	}
-	return fmt.Sprintf("%T", err)
-}
-
 func (stor *Storage) metricsAccountError(volKey uint64, op string, err error) {
 	if err == nil || stor.metrics == nil || stor.metrics.IOErrors == nil {
 		return
 	}
 	stor.metrics.IOErrors.Add(context.Background(), 1, metric.WithAttributes(
-		volAttr(volKey), AttrIOOperation.String(op), semconv.ErrorTypeKey.String(errorType(err))))
+		volAttr(volKey), AttrIOOperation.String(op), semconv.ErrorTypeKey.String(telemetry.ErrorType(err))))
 }
 
 func (stor *Storage) metricsAccountWriteError(volKey uint64, err error) {

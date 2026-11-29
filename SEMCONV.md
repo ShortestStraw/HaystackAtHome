@@ -91,7 +91,7 @@ General rules:
 | `haystack.volume.state` | string | `used`, `free` | Part of the volume space; `used + free = haystack.volume.limit` |
 | `haystack.object.state` | string | `live`, `deleted` | State of an indexed object; deleted objects wait for compaction |
 | `haystack.compaction.outcome` | string | `success`, `failure` | Result of a compaction run |
-| `error.type` *(official)* | string | Go type of the error, e.g. `*fs.PathError` | Set on failures only |
+| `error.type` *(official)* | string | Go type of the error with generic `fmt`/`errors` wrappers skipped, e.g. `*fs.PathError`, `*models.ErrObjCSMismatch`; `context.Canceled`, `context.DeadlineExceeded` for cancelled operations (`internal/telemetry.ErrorType`) | Set on failures only |
 | `disk.io.direction` *(official)* | string | `read`, `write` | Direction of volume data transfer |
 
 Mapping of HTTP responses to `haystack.photo.outcome`:

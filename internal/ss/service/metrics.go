@@ -123,7 +123,7 @@ func (s *Service) recordCompaction(ctx context.Context, volKey uint64, start tim
 	attrs := []attribute.KeyValue{volAttr(volKey), telemetry.AttrCompactionOutcome.String("success")}
 	if err != nil {
 		attrs[1] = telemetry.AttrCompactionOutcome.String("failure")
-		attrs = append(attrs, semconv.ErrorTypeKey.String(fmt.Sprintf("%T", errors.Unwrap(err))))
+		attrs = append(attrs, semconv.ErrorTypeKey.String(telemetry.ErrorType(err)))
 	}
 	s.metrics.compactionDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
 	if err == nil && reclaimed > 0 {
