@@ -271,11 +271,11 @@ func TestTwoWritesParallel(t *testing.T) {
 	data1 := bytes.Repeat([]byte{0xAA}, 4*1024)
 	data2 := bytes.Repeat([]byte{0xBB}, 8*1024)
 
-	wr1, off1, err := stor.PutObjectWriter(volKey, 1, uint64(len(data1)))
+	wr1, err := stor.PutObjectWriter(volKey, 1, uint64(len(data1)))
 	if diff := cmp.Diff(nil, err, cmpopts.EquateErrors()); diff != "" {
 		t.Fatalf("PutObjectWriter 1 (-want +got):\n%s", diff)
 	}
-	wr2, off2, err := stor.PutObjectWriter(volKey, 2, uint64(len(data2)))
+	wr2, err := stor.PutObjectWriter(volKey, 2, uint64(len(data2)))
 	if diff := cmp.Diff(nil, err, cmpopts.EquateErrors()); diff != "" {
 		t.Fatalf("PutObjectWriter 2 (-want +got):\n%s", diff)
 	}
@@ -315,8 +315,8 @@ func TestTwoWritesParallel(t *testing.T) {
 		}
 	}
 
-	checkRead(1, off1, data1)
-	checkRead(2, off2, data2)
+	checkRead(1, wr1.Offset(), data1)
+	checkRead(2, wr2.Offset(), data2)
 }
 
 // TestOneWriteManyReadsParallel verifies that a single large in-flight write
@@ -367,7 +367,7 @@ func TestOneWriteManyReadsParallel(t *testing.T) {
 	preObjs := make([]preObj, numReaders)
 	for i := range preObjs {
 		data := bytes.Repeat([]byte{byte(i + 1)}, preWriteSz)
-		wr, off, err := stor.PutObjectWriter(volKey, uint64(i+1), uint64(len(data)))
+		wr, err := stor.PutObjectWriter(volKey, uint64(i+1), uint64(len(data)))
 		if diff := cmp.Diff(nil, err, cmpopts.EquateErrors()); diff != "" {
 			t.Fatalf("PutObjectWriter pre[%d] (-want +got):\n%s", i, diff)
 		}
@@ -377,14 +377,14 @@ func TestOneWriteManyReadsParallel(t *testing.T) {
 		if err := wr.Close(); err != nil {
 			t.Fatalf("Close pre[%d]: %v", i, err)
 		}
-		preObjs[i] = preObj{uint64(i + 1), off, data}
+		preObjs[i] = preObj{uint64(i + 1), wr.Offset(), data}
 	}
 
 	// Start the single large write in a goroutine, writing in small chunks so
 	// it stays in-flight while the readers run.
 	writeData := bytes.Repeat([]byte{0xFF}, writeSz)
 	writerKey := uint64(numReaders + 1)
-	wr, wrOff, err := stor.PutObjectWriter(volKey, writerKey, uint64(len(writeData)))
+	wr, err := stor.PutObjectWriter(volKey, writerKey, uint64(len(writeData)))
 	if diff := cmp.Diff(nil, err, cmpopts.EquateErrors()); diff != "" {
 		t.Fatalf("PutObjectWriter writer (-want +got):\n%s", diff)
 	}
@@ -451,7 +451,7 @@ func TestOneWriteManyReadsParallel(t *testing.T) {
 	wg.Wait()
 
 	// Verify the written object is also readable and correct after all goroutines finish.
-	rd, err := stor.GetObjectReader(volKey, writerKey, wrOff)
+	rd, err := stor.GetObjectReader(volKey, writerKey, wr.Offset())
 	if diff := cmp.Diff(nil, err, cmpopts.EquateErrors()); diff != "" {
 		t.Fatalf("GetObjectReader writer (-want +got):\n%s", diff)
 	}

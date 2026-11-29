@@ -284,6 +284,39 @@ func (vol *Volume) Sync() (error) {
 	return err
 }
 
+// Truncate cuts the volume back to @off and makes the new size durable.
+// It is used to discard an unfinished needle at the volume tail, so @off must lie in
+// [HeaderEnd(), current size]. The caller must guarantee that no writer appends
+// concurrently (storage holds the volume write turn) and that nobody reads beyond @off.
+func (vol *Volume) Truncate(off uint64) error {
+	vol.wrLock.Lock()
+	defer vol.wrLock.Unlock()
+
+	cursor := vol.cursor.Load()
+	if off < uint64(headerOndiskSize) || off > cursor {
+		return models.NewErrInvalidParams(fmt.Sprintf("truncate offset '%d' out of range [%d, %d]", off, headerOndiskSize, cursor))
+	}
+
+	if err := vol.io.Truncate(int64(off)); err != nil {
+		return fmt.Errorf("failed to truncate volume to '%d': %w", off, err)
+	}
+	// writes go through the fd position, so move it back as well
+	if _, err := vol.io.Seek(int64(off), io.SeekStart); err != nil {
+		return fmt.Errorf("failed to seek volume to '%d': %w", off, err)
+	}
+	vol.cursor.Store(off)
+
+	if err := vol.io.Sync(); err != nil {
+		return fmt.Errorf("failed to sync truncated volume: %w", err)
+	}
+	vol.sync_offset = off
+
+	if vol.logger != nil {
+		vol.logger.Info("Truncate", "offset", off, "discarded", cursor-off)
+	}
+	return nil
+}
+
 // Close waits for readers and writers termination than close io and destruct Volume
 // You must not use @vol after Close()
 func (vol *Volume) Close() (err error) {

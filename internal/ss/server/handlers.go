@@ -84,8 +84,8 @@ func (s *Server) PutObj(stream grpc.ClientStreamingServer[transport.PutObjReq, t
 	}
 
 	// Use sync.Once so Close is called exactly once across both the error/cancel
-	// path (deferred) and the success path (explicit). The deferred call
-	// zero-pads any partial write so the per-volume FIFO queue stays unblocked.
+	// path (deferred) and the success path (explicit). On the error path Close
+	// discards the partial object and releases the per-volume write turn.
 	var (
 		once     sync.Once
 		closeErr error

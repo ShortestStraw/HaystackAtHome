@@ -286,23 +286,14 @@ func (s *Service) PutObj(ctx context.Context, objKey, dataSize uint64) (io.Write
 	ticket := vq.issue()
 	s.objsLock.Unlock()
 
-	// PutObjectWriter writes the needle header and must not run under objsLock
-	// — it would block reads for the duration of a syscall.
-	fd, off, err := s.stor.PutObjectWriter(volKey, objKey, dataSize)
-	if err != nil {
-		s.objsLock.Lock()
-		s.pending[volKey] -= dataSize
-		s.objsLock.Unlock()
-		return nil, fmt.Errorf("failed to get object writer: %v", err)
-	}
-
+	// Storage writer is created lazily inside the volume turn (see writer.Write),
+	// so storage write queue order always matches the ticket order and objsLock
+	// critical section stays short.
 	s.wg.Add(1)
 	return &writer{
 		s:      s,
-		fd:     fd,
 		key:    objKey,
 		volKey: volKey,
-		off:    off,
 		size:   dataSize,
 		vq:     vq,
 		ticket: ticket,
@@ -369,10 +360,10 @@ func (s *Service) getVolQueue(volKey uint64) *volQueue {
 
 type writer struct {
 	s       *Service
-	fd      io.WriteCloser
+	fd      models.ObjectWriter // created on the first Write inside the volume turn
+	openErr error               // error of storage writer creation
 	key     uint64
 	volKey  uint64
-	off     uint64
 	size    uint64
 	written uint64
 	vq      *volQueue
@@ -387,6 +378,15 @@ func (w *writer) Write(b []byte) (int, error) {
 	if !w.started {
 		w.vq.waitTurn(w.ticket)
 		w.started = true
+		// Previous writers of this volume are closed, so storage writer gets
+		// its storage write turn immediately.
+		w.fd, w.openErr = w.s.stor.PutObjectWriter(w.volKey, w.key, w.size)
+		if w.openErr != nil {
+			w.openErr = fmt.Errorf("failed to get object writer: %w", w.openErr)
+		}
+	}
+	if w.openErr != nil {
+		return 0, w.openErr
 	}
 	n, err := w.fd.Write(b)
 	if n > 0 {
@@ -398,57 +398,39 @@ func (w *writer) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// padToFull fills the needle's remaining data bytes with zeros.
-// This keeps the volume layout consistent when the caller abandons a write
-// (e.g. network cancellation): the needle on disk gets a valid footer so the
-// volume scanner can traverse past it. The object is not added to the index,
-// so GetObj can never return the corrupted data.
-func (w *writer) padToFull() {
-	const chunkSize = 32 * 1024
-	var buf [chunkSize]byte
-	remaining := w.size - w.written
-	for remaining > 0 {
-		n := remaining
-		if n > chunkSize {
-			n = chunkSize
-		}
-		written, err := w.fd.Write(buf[:n])
-		remaining -= uint64(written)
-		if err != nil { // includes io.EOF when the needle is exactly full
-			return
-		}
-	}
-}
-
 // Close flushes the write to storage, adds the object to the index (so GetObj
-// only sees it after fdatasync), releases the volume queue slot, and signals
+// only sees it after sync), releases the volume queue slot, and signals
 // the service WaitGroup. If Write was never called, Close still waits for its
 // turn before releasing so the queue always advances correctly.
+//
+// If the caller did not write all declared bytes (e.g. cancelled RPC) storage
+// discards the unfinished object from the volume and Close returns an error;
+// the object is not indexed and the key stays reusable.
 func (w *writer) Close() error {
 	if !w.started {
 		w.vq.waitTurn(w.ticket)
 	}
 
-	// Pad with zeros if the caller did not write all declared bytes.
-	// The needle must be complete on disk for the volume scanner to advance
-	// past it correctly; an incomplete needle corrupts all subsequent offsets.
-	if w.written < w.size {
-		w.padToFull()
+	var err error
+	switch {
+	case w.fd != nil:
+		// fd.Close triggers sync. Run without objsLock so concurrent reads
+		// are not blocked for the full duration of disk flush.
+		err = w.fd.Close()
+	case w.openErr != nil:
+		err = w.openErr
+	default:
+		// nothing was written, storage was not involved at all
+		err = models.NewErrObjValidation(fmt.Sprintf("object '%d' write aborted: no data written", w.key), 0)
 	}
-
-	// fd.Close triggers fdatasync. Run without objsLock so concurrent reads
-	// are not blocked for the full duration of disk flush.
-	err := w.fd.Close()
 
 	w.s.objsLock.Lock()
 	// Index the object only when all declared bytes were written and flushed.
-	// A partial write (e.g. cancelled RPC) is padded with zeros for volume
-	// consistency but must not appear in the index — the key stays reusable.
 	if err == nil && w.written == w.size {
 		_ = w.s.objs.AddObj(w.volKey, models.ObjInfo{
 			Key:      w.key,
 			DataSize: w.size,
-			Offset:   w.off,
+			Offset:   w.fd.Offset(),
 		})
 	}
 	w.s.pending[w.volKey] -= w.size

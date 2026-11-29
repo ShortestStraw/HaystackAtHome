@@ -17,6 +17,14 @@ type WriteAtCloser interface {
 	io.Closer
 }
 
+// ObjectWriter is returned by Storage.PutObjectWriter.
+type ObjectWriter interface {
+	io.WriteCloser
+	// Offset returns object (needle) offset in the volume. The offset is assigned when
+	// the writer gets its turn in the volume write queue, so it is valid only after Close() returned nil.
+	Offset() uint64
+}
+
 type VolumeSpaceUsage struct {
 	Free             uint64  // space that can be written by new objects
 	Used             uint64  // space used by all objects
@@ -110,17 +118,19 @@ type Storage interface {
 	// TODO returns reference on struct with progress counters (atomics or prom)
 	CompactVolume(ctx context.Context, fromKey, toKey uint64) error
 
-	// PutObjectWriter creates io.WriteCloser to which object data must be written.
-	// You must write exactly dataSize bytes to it, otherwise it neither io.UnexepectedEOF or 
-	// , when io closed, Close() returns ErrValidation
+	// PutObjectWriter creates ObjectWriter to which object data must be written.
+	// It reserves space for the object in the volume, but the object position is
+	// assigned only when the writer gets its turn in the volume write queue (on first Write).
+	// You must write exactly dataSize bytes to it, otherwise Close() returns ErrObjValidation
+	// and the unfinished object is discarded from the volume as if it was never written.
 	//
-	// Second returned value is offset of this object start in data stream. It is an ErrValidation to call
-	// GetObjectReader or MarkDeleteObject on object, which io was not closed yet.
-	// 
-	// For PutObjectWriter Close should be offloaded 
+	// Object offset is available via ObjectWriter.Offset() after successful Close(). It is an
+	// ErrValidation to call GetObjectReader or MarkDeleteObject on object, which io was not closed yet.
+	//
+	// For PutObjectWriter Close should be offloaded
 	// (since it make block for a lot of time) to coroutine like that
 	//
-	//	io, off, err := PutObjectWriter(...)
+	//	io, err := PutObjectWriter(...)
 	//	...
 	//	ch := make(chan error, 1)
 	//	go func(){ err := io.Close(); ch<- err; close(ch) }()
@@ -131,10 +141,9 @@ type Storage interface {
 	//		...
 	//	}
 	//
-	// On errored Close() data is in undefined state and full object write should be retried.
-	// Storage must provide retry mechanism for this case, but user should be ready to do it by himself. 
+	// On errored Close() the object is not stored and full object write should be retried.
 	// On successfull Close() data must be fully written, synced and can be read by GetObjectReader.
-	PutObjectWriter(volKey, objKey, dataSize uint64) (io.WriteCloser, uint64, error)
+	PutObjectWriter(volKey, objKey, dataSize uint64) (ObjectWriter, error)
 
 	// GetObjectReader creates io.ReadCloser from which object data can be read
 	// data can be read until io.EOF or until io.Close() called.
