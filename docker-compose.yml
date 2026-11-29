@@ -1,151 +1,199 @@
-version: '3.8'
+# HaystackAtHome with the observability stack.
+#
+#   docker compose up --build -d        (or: podman compose up --build -d)
+#
+#   Photo API (GW)      http://localhost:8080   see api/openapi.yaml
+#   Grafana             http://localhost:3000   admin / admin
+#   Prometheus          http://localhost:9090
+#   Tempo / Loki        http://localhost:3200 / http://localhost:3100
+#
+# All services send telemetry with OTLP to the OpenTelemetry Collector, which
+# routes traces to Tempo, metrics to Prometheus and logs to Loki. loadgen starts
+# generating traffic only after GW /readyz answers 200. See doc/observability.md.
+
+x-haystack: &haystack
+  image: haystack:latest
+  build: .
+  restart: unless-stopped
+  networks: [haystack-net]
+  depends_on:
+    otel-collector:
+      condition: service_started
+
+x-otel-env: &otel-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  OTEL_EXPORTER_OTLP_INSECURE: "true"
+  OTEL_METRIC_EXPORT_INTERVAL: "10000"
 
 services:
+  # ── product ────────────────────────────────────────────────────────────────
   ss1:
-    image: haystack
+    <<: *haystack
     container_name: haystack-ss-1
-    command:  |
-      /bin/bash -c "
-      cat > config.toml << EOF
-      log_level = 2
-
-      # log_path: path to log file. Empty string means stdout.
-      log_path = \"/var/log/haystack/ss.log\"
-
-      [server]
-      # address: host:port for the gRPC listener.
-      address = \"0.0.0.0:50051\"
-
-      # prometheus: host:port for /metrics http endpoint. If not specified then metrics are not exported
-      prometheus = \"0.0.0.0:55551\"
-
-      [service]
-      # vol_num: number of volumes to work with. Can be increase on restart, but must be descrease to prevent data loss
-      vol_num = 20
-
-      # mem_limit: memory_limit for in memory object mapping table in KiB
-      mem_limit = 1048576 # 1024 * 1024 KiBs = 1 GiB
-
-      uid = 1234567890
-
-      # vol_max_size: maximum size of a single volume file, in bytes.
-      # Default: 107374182400 (100 GiB)
-      vol_max_size = 107374182400
-
-      [storage]
-      # root_dir: directory that holds volume files and the index.
-      root_dir = \"/var/lib/haystack/ss/alpha\"
-
-      # checksumming: validate CRC64 on reads and compute it on writes.
-      checksumming = true
-
-      # buffering: buffer writes before syncing (not implemented yet).
-      buffering = 0
-      EOF
-      mkdir -p /var/lib/haystack/ss/alpha
-      ss -config ./config.toml -log-level 3
-      "
-    networks:
-      - haystack-net
+    command: ["ss", "-config", "/etc/haystack/ss.toml", "-log-level", "2"]
+    environment:
+      <<: *otel-env
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=ss1
+    volumes:
+      - ./deploy/haystack/ss1.toml:/etc/haystack/ss.toml:ro,z
+      - ss1-data:/var/lib/haystack/ss
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/readyz"]
+      interval: 5s
+      timeout: 2s
+      retries: 30
     ports:
       - "50051:50051"
-    restart: unless-stopped
 
   ss2:
-    image: haystack
+    <<: *haystack
     container_name: haystack-ss-2
-    command:  |
-      /bin/bash -c "
-      cat > config.toml << EOF
-      log_level = 2
-
-      # log_path: path to log file. Empty string means stdout.
-      log_path = \"/var/log/haystack/ss.log\"
-
-      [server]
-      # address: host:port for the gRPC listener.
-      address = \"0.0.0.0:50052\"
-
-      # prometheus: host:port for /metrics http endpoint. If not specified then metrics are not exported
-      prometheus = \"0.0.0.0:55552\"
-
-      [service]
-      # vol_num: number of volumes to work with. Can be increase on restart, but must be descrease to prevent data loss
-      vol_num = 20
-
-      # mem_limit: memory_limit for in memory object mapping table in KiB
-      mem_limit = 1048576 # 1024 * 1024 KiBs = 1 GiB
-
-      uid = 1234567890
-
-      # vol_max_size: maximum size of a single volume file, in bytes.
-      # Default: 107374182400 (100 GiB)
-      vol_max_size = 107374182400
-
-      [storage]
-      # root_dir: directory that holds volume files and the index.
-      root_dir = \"/var/lib/haystack/ss/beta\"
-
-      # checksumming: validate CRC64 on reads and compute it on writes.
-      checksumming = true
-
-      # buffering: buffer writes before syncing (not implemented yet).
-      buffering = 0
-      EOF
-      mkdir -p /var/lib/haystack/ss/beta
-      ss -config ./config.toml -log-level 3
-      "
-    networks:
-      - haystack-net
+    command: ["ss", "-config", "/etc/haystack/ss.toml", "-log-level", "2"]
+    environment:
+      <<: *otel-env
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=ss2
+    volumes:
+      - ./deploy/haystack/ss2.toml:/etc/haystack/ss.toml:ro,z
+      - ss2-data:/var/lib/haystack/ss
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/readyz"]
+      interval: 5s
+      timeout: 2s
+      retries: 30
     ports:
       - "50052:50052"
-    restart: unless-stopped
 
   gw1:
-    image: haystack
+    <<: *haystack
     container_name: haystack-gw-1
-    command:  |
-      /bin/bash -c "
-      cat > config.toml << EOF
-      # SS endpoints
-      [SS]
-      [SS.alpha]
-      endpoint = \"ss1:50051\"
-
-
-      [SS.beta]
-      endpoint = \"ss2:50052\"
-
-
-      # API gateway endpoints
-      [GW]
-      [GW.alpha]
-      endpoint = \"0.0.0.0:8080\"
-      EOF
-      gw -config ./config.toml -log-level 3 -name alpha
-      "
+    command: ["gw", "-config", "/etc/haystack/gw.toml", "-name", "alpha", "-log-level", "2"]
+    environment:
+      <<: *otel-env
+    volumes:
+      - ./deploy/haystack/gw.toml:/etc/haystack/gw.toml:ro,z
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/healthz"]
+      interval: 5s
+      timeout: 2s
+      retries: 30
     ports:
       - "8080:8080"
     depends_on:
-      - ss1
-      - ss2
-    networks:
-      - haystack-net
+      otel-collector:
+        condition: service_started
+      ss1:
+        condition: service_started
+      ss2:
+        condition: service_started
+
+  # load generator: polls GW /readyz until HTTP 200, only then starts traffic
+  loadgen:
+    <<: *haystack
+    container_name: haystack-loadgen
+    command: ["loadgen", "-target", "http://gw1:8080", "-ready-timeout", "3m", "-rps", "25", "-workers", "8", "-max-photo-size", "262144"]
+    environment:
+      <<: *otel-env
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=loadgen
+    restart: "no"
+    depends_on:
+      gw1:
+        condition: service_started
+
+  # ── observability ──────────────────────────────────────────────────────────
+  otel-collector:
+    image: docker.io/otel/opentelemetry-collector-contrib:0.130.0
+    container_name: haystack-otel-collector
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./deploy/otel-collector/config.yaml:/etc/otelcol/config.yaml:ro,z
+    networks: [haystack-net]
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on: [tempo, prometheus, loki]
     restart: unless-stopped
 
-  # gw2:
-  #   image: haystack
-  #   container_name: haystack-gw-2
-  #   command: ["./gw", "--listen", ":8081", "--ss-nodes", "ss1:50051,ss2:50052"]
-  #   ports:
-  #     - "8081:8081"
-  #   depends_on:
-  #     - ss1
-  #     - ss2
-  #   networks:
-  #     - haystack-net
-  #   restart: unless-stopped
+  tempo:
+    image: docker.io/grafana/tempo:2.8.1
+    container_name: haystack-tempo
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    user: "0"
+    volumes:
+      - ./deploy/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro,z
+      - tempo-data:/var/tempo
+    networks: [haystack-net]
+    ports:
+      - "3200:3200"
+    restart: unless-stopped
+
+  prometheus:
+    image: docker.io/prom/prometheus:v3.5.0
+    container_name: haystack-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-otlp-receiver
+      - --web.enable-remote-write-receiver
+      - --enable-feature=exemplar-storage,native-histograms
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,z
+      - prometheus-data:/prometheus
+    networks: [haystack-net]
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  loki:
+    image: docker.io/grafana/loki:3.5.1
+    container_name: haystack-loki
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    user: "0"
+    volumes:
+      - ./deploy/loki/loki.yaml:/etc/loki/loki.yaml:ro,z
+      - loki-data:/loki
+    networks: [haystack-net]
+    ports:
+      - "3100:3100"
+    restart: unless-stopped
+
+  grafana:
+    image: docker.io/grafana/grafana:12.0.2
+    container_name: haystack-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_FEATURE_TOGGLES_ENABLE: traceToMetrics
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/haystack-overview.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro,z
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro,z
+      - grafana-data:/var/lib/grafana
+    networks: [haystack-net]
+    ports:
+      - "3000:3000"
+    depends_on: [prometheus, tempo, loki]
+    restart: unless-stopped
+
+  # receives Grafana alert notifications (webhook contact point) and prints them
+  alert-sink:
+    image: docker.io/mendhak/http-https-echo:37
+    container_name: haystack-alert-sink
+    environment:
+      HTTP_PORT: "8080"
+      LOG_IGNORE_PATH: /healthz
+    networks: [haystack-net]
+    restart: unless-stopped
 
 networks:
   haystack-net:
     driver: bridge
+
+volumes:
+  ss1-data:
+  ss2-data:
+  tempo-data:
+  prometheus-data:
+  loki-data:
+  grafana-data:

@@ -89,3 +89,12 @@ To run benchmarks run
 ```bash
 make bench
 ```
+## 🔭 Observability
+
+The full stack (2 storage nodes, gateway, load generator, OpenTelemetry Collector,
+Tempo, Prometheus, Loki, Grafana with SLO dashboards and alerting) runs with:
+```bash
+docker compose up --build -d   # Grafana: http://localhost:3000 (admin/admin)
+```
+See [doc/observability.md](doc/observability.md), telemetry conventions in
+[SEMCONV.md](SEMCONV.md) and the photo API in [api/openapi.yaml](api/openapi.yaml).

@@ -1,9 +1,9 @@
 VERSION_FILE := Vers.ion
 VERSION ?= $(shell cat $(VERSION_FILE))
-VERSION_VAR ?= HaystackAtHome/internal/build_info.version
+VERSION_VAR ?= HaystackAtHome/internal/build_version.version
 
 BIN_DIR ?= $(abspath bin)
-PROGS := gw ss client
+PROGS := gw ss client loadgen
 
 .PHONY: version-bump-patch version-bump-minor version-bump-major build clean build-grpc test bench bench-storage bench-scanner
 

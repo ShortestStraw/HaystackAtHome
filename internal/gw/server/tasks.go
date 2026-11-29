@@ -211,7 +211,7 @@ func GetTask(task *Task, w http.ResponseWriter, r *http.Request) {
 			if ok {
 				switch st.Code() {
 				case codes.NotFound:
-					slog.ErrorContext(r.Context(), "GetTask", "Get object stream error", "Object not found")
+					slog.InfoContext(r.Context(), "object not found", "op", "GetTask", "key", key)
 					w.WriteHeader(http.StatusNotFound)
 					return
 				case codes.Unavailable:
@@ -270,7 +270,7 @@ func DeleteTask(task *Task, w http.ResponseWriter, r *http.Request) {
 		if ok {
 			switch st.Code() {
 			case codes.NotFound:
-				slog.InfoContext(r.Context(), "DeleteTask", "object not found", key)
+				slog.InfoContext(r.Context(), "object not found", "op", "DeleteTask", "key", key)
 				w.WriteHeader(http.StatusNotFound)
 				return
 			default:

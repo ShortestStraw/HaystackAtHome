@@ -1,0 +1,22 @@
+# Grafana Alertmanager: where alert notifications go.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: haystack-oncall
+    receivers:
+      - uid: haystack-oncall-webhook
+        type: webhook
+        settings:
+          # alert-sink prints every received notification (docker logs haystack-alert-sink)
+          url: http://alert-sink:8080/alerts
+          httpMethod: POST
+        disableResolveMessage: false
+
+policies:
+  - orgId: 1
+    receiver: haystack-oncall
+    group_by: [alertname, service_name]
+    group_wait: 10s
+    group_interval: 1m
+    repeat_interval: 1h

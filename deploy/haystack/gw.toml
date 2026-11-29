@@ -1,0 +1,11 @@
+# API gateway (docker compose): storage nodes of the hash ring and gateway endpoints
+[SS]
+[SS.alpha]
+endpoint = "ss1:50051"
+
+[SS.beta]
+endpoint = "ss2:50052"
+
+[GW]
+[GW.alpha]
+endpoint = "0.0.0.0:8080"
