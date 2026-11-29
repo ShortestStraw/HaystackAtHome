@@ -24,6 +24,21 @@ uid = 1234567890
 # Default: 107374182400 (100 GiB)
 vol_max_size = 107374182400
 
+# Background compaction reclaims space of deleted objects by rewriting a volume
+# file without them (one volume at a time, reads and deletes keep being served,
+# writes go to other volumes meanwhile). Disabled by default.
+#
+# compact_interval: how often to look for a volume to compact, as a duration
+# string ("10m", "1h"). "0" disables background compaction.
+# compact_interval = "0"
+#
+# compact_threshold: minimum ratio of deleted bytes to written bytes of a volume
+# to compact it, in [0, 1]. Default: 0.3
+# compact_threshold = 0.3
+#
+# compact_min_bytes: minimum deleted bytes in a volume to compact it. Default: 0
+# compact_min_bytes = 1073741824
+
 [storage]
 # root_dir: directory that holds volume files and the index.
 root_dir = "/var/lib/haystack/ss/alpha"

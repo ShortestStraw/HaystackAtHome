@@ -46,7 +46,15 @@ type Service struct {
 	oalloct   alloc_t
 	volQueues sync.Map            // uint64 -> *volQueue
 	pending   map[uint64]uint64   // volKey -> bytes reserved but not yet durable; protected by objsLock
-	wg        sync.WaitGroup      // counts writers returned to callers but not yet closed
+	wg        sync.WaitGroup      // counts writers returned to callers but not yet closed, and running compactions
+	sealed    map[uint64]struct{} // volumes closed for new writes (being compacted); protected by objsLock
+
+	compactMu  sync.Mutex         // held by the running CompactVolume, see compaction.go
+	compactCfg compactionPolicy   // background compaction policy, zero interval disables it
+	bgCancel   context.CancelFunc // stops the background compaction loop
+	bgDone     chan struct{}      // closed when the background compaction loop exits
+
+	testBeforeCommit func()       // test hook called by CompactVolume between the copy and the commit
 }
 
 type Option func(s *Service)
@@ -84,6 +92,19 @@ func WithAllocatorRR() Option {
 	}
 }
 
+// WithCompaction enables the background compaction loop: every @interval the volume
+// with the highest deleted/written ratio is compacted if the ratio is at least
+// @threshold and at least @minBytes are deleted in it. Zero @interval disables the loop.
+func WithCompaction(interval time.Duration, threshold float64, minBytes uint64) Option {
+	return func(s *Service) {
+		s.compactCfg = compactionPolicy{
+			interval:  interval,
+			threshold: threshold,
+			minBytes:  minBytes,
+		}
+	}
+}
+
 // New constructs a Service. Call InitObjTable to populate the object index
 // before serving requests. WithServiceFeatures is mandatory.
 // If WithUID is not provided a random UID is generated.
@@ -94,6 +115,7 @@ func New(ctx context.Context, stor models.Storage, opts ...Option) (*Service, er
 		oalloct:  ALLOCATOR_DEF,
 		memLimit: memLimitDefault,
 		pending:  make(map[uint64]uint64),
+		sealed:   make(map[uint64]struct{}),
 	}
 
 	for _, opt := range opts {
@@ -138,6 +160,10 @@ func (s *Service) validate(ctx context.Context) error {
 		return models.NewErrInvalidParams("failed to query storage stats as storage test")
 	}
 
+	if err := s.compactCfg.validate(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -172,6 +198,8 @@ func (s *Service) InitObjTable(ctx context.Context) error {
 	case ALLOCATOR_UNKNOWN:
 		return models.NewErrInvalidParams("unknown allocator is specified")
 	}
+
+	s.startCompactionLoop()
 
 	return nil
 }
@@ -267,8 +295,17 @@ func (s *Service) PutObj(ctx context.Context, objKey, dataSize uint64) (io.Write
 		return nil, models.NewErrNoMem("no memory left for object index")
 	}
 
+	// Volumes sealed for compaction take no new writes.
+	volKey, ok := s.oalloc.Next(dataSize, s.isSealed)
+	if !ok {
+		s.objsLock.Unlock()
+		if s.logg != nil {
+			s.logg.Error("no volume available for write", "sealed", len(s.sealed))
+		}
+		return nil, models.NewErrNoMem("no volume available for write")
+	}
+
 	// Account for in-flight writes when checking free space.
-	volKey := s.oalloc.Next(dataSize)
 	used := s.objs.CurrentSize(volKey) + s.pending[volKey]
 	maxSize := s.objs.MaxSize(volKey)
 	if maxSize < used || maxSize-used < dataSize {
@@ -336,8 +373,18 @@ func (s *Service) DelObj(ctx context.Context, objKey uint64) error {
 	return s.objs.MarkDeleted(objKey)
 }
 
+// isSealed reports whether the volume takes no new writes. Must be called under objsLock.
+func (s *Service) isSealed(volKey uint64) bool {
+	_, ok := s.sealed[volKey]
+	return ok
+}
+
 func (s *Service) Stop(ctx context.Context) error {
-	// Drain all in-flight writers before the caller shuts down storage.
+	// Stop background compaction first: a compaction it started is cancelled and
+	// finishes below together with the writers.
+	s.stopCompactionLoop()
+
+	// Drain all in-flight writers and compactions before the caller shuts down storage.
 	done := make(chan struct{})
 	go func() { s.wg.Wait(); close(done) }()
 	select {

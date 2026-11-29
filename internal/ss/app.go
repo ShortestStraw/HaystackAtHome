@@ -86,6 +86,13 @@ func FromConfig(ctx context.Context, logger *slog.Logger, cfg *conf.Config) (*Ap
 	))
 	svcOpts = append(svcOpts, service.WithMemoryLimit(cfg.Service.MemLimit))
 	svcOpts = append(svcOpts, service.WithAllocatorRR())
+	if cfg.Service.CompactInterval > 0 {
+		svcOpts = append(svcOpts, service.WithCompaction(
+			cfg.Service.CompactInterval, cfg.Service.CompactThreshold, cfg.Service.CompactMinBytes,
+		))
+		logger.Info("Using background compaction", "interval", cfg.Service.CompactInterval,
+			"threshold", cfg.Service.CompactThreshold, "minBytes", cfg.Service.CompactMinBytes)
+	}
 
 	svc, err := service.New(ctx, stor, svcOpts...)
 	if err != nil {

@@ -9,8 +9,10 @@ import (
 // delete is not accumulated since it is hard to use it in allocation algorithms
 type Allocator interface {
 	// takes object size to be written and returns volume 
-	// key for which write is the most cheapest among all volumes
-	Next(uint64) uint64 
+	// key for which write is the most cheapest among all volumes.
+	// Volumes for which @skip returns true (sealed for compaction, etc.) are never
+	// returned; false is reported when no volume is left to choose from.
+	Next(size uint64, skip func(volKey uint64) bool) (uint64, bool)
 }
 
 type accums struct {
@@ -33,10 +35,17 @@ func NewRR(volNum uint64) *AllocatorRR {
 	}
 }
 
-func (a *AllocatorRR) Next(size uint64) uint64 {
-	next := a.round
-	a.round = (a.round + 1) % a.max
-	return next
+func (a *AllocatorRR) Next(size uint64, skip func(volKey uint64) bool) (uint64, bool) {
+	// at most one full round: every volume is tried once, skipped ones do not
+	// break the round robin order for the following calls
+	for i := uint64(0); i < a.max; i++ {
+		next := a.round
+		a.round = (a.round + 1) % a.max
+		if skip == nil || !skip(next) {
+			return next, true
+		}
+	}
+	return 0, false
 }
 
 // Exponential generator is working with following rules: 
