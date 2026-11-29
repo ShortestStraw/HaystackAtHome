@@ -6,7 +6,9 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 
 	"HaystackAtHome/internal/ss/models"
 
@@ -213,6 +215,13 @@ func (it *Iter) runRa(ctx context.Context) {
 
 	total := uint64(0)
 	defer func() { it.ra.toggle <- struct{}{} }()
+	// a panic here would crash the process: turn it into iterator error instead
+	// (runs before the toggle above, so the consumer sees the error)
+	defer func() {
+		if v := recover(); v != nil {
+			it.ra.err = models.NewErrFatal(fmt.Errorf("panic in needle readahead: %v\n%s", v, debug.Stack()))
+		}
+	}()
 
 	bufLen := uint64(len(*it.ra.buf))
 

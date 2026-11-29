@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lunixbochs/struc"
+	"golang.org/x/sys/unix"
 )
 
 type HeaderValidationError struct {
@@ -33,7 +34,9 @@ const (
 	maxPendingReads = 128
 )
 
-// Storage service volume.$i ondisk header. Big endian. Must be @volumeHeaderOndiskSize bytes long in raw format
+// Storage service volume.$i ondisk header. Big endian. Must be @volumeHeaderOndiskSize bytes long in raw format.
+// Reserved[0] holds the volume generation (see Header.Generation); volumes written before
+// generations were introduced have it zeroed, which is a valid generation 0.
 type headerOndisk struct {
 	Magic     uint64     `struc:"uint64,big"`
 	Id        uint64     `struc:"uint64,big"`
@@ -76,13 +79,17 @@ type Header struct {
 	Id        uint64
 	MaxSize   uint64
 	Version   uint32
+	// Generation is incremented every time the volume file is rewritten (compaction),
+	// so a file of the same volume key can be told from its predecessor. Stored in Reserved[0].
+	Generation uint32
 }
 
 func headerFrom(headerOndisk *headerOndisk) (header Header) {
 	return Header{
-		Id:        headerOndisk.Id,
-		MaxSize:   headerOndisk.MaxSize,
-		Version:   headerOndisk.Version,
+		Id:         headerOndisk.Id,
+		MaxSize:    headerOndisk.MaxSize,
+		Version:    headerOndisk.Version,
+		Generation: headerOndisk.Reserved[0],
 	}
 }
 
@@ -167,6 +174,12 @@ func Open(path string, logger *slog.Logger) (*Volume, error) {
 
 // Creates new volume file, filled its header and return new *Volume instance 
 func CreateAndOpen(path string, id uint64, maxSize uint64, logger *slog.Logger) (*Volume, error) {
+	return CreateAndOpenGen(path, id, maxSize, 0, logger)
+}
+
+// CreateAndOpenGen is CreateAndOpen with explicit volume generation (see Header.Generation).
+// Used when a volume is rewritten so the new file supersedes the old one.
+func CreateAndOpenGen(path string, id uint64, maxSize uint64, generation uint32, logger *slog.Logger) (*Volume, error) {
 	if path == "" || path == "." || path == ".." {
 		return nil, models.NewErrInvalidParams(fmt.Sprintf("invalid path '%s'", path))
 	}
@@ -194,7 +207,7 @@ func CreateAndOpen(path string, id uint64, maxSize uint64, logger *slog.Logger) 
 		Version: currentVersion,
 		Id: id,
 		MaxSize: maxSize,
-		Reserved: [3]uint32{0, 0, 0},
+		Reserved: [3]uint32{generation, 0, 0},
 	}
 
 	if err = validateHeader(headerOndisk); err != nil {
@@ -262,11 +275,18 @@ func (vol *Volume) Size() (unsyced, synced uint64) { return vol.cursor.Load(), v
 // length of ondisk VolumeHeader
 func (vol *Volume) HeaderEnd() (int) { return headerOndiskSize }
 
+// datasync flushes volume data and metadata needed to read it back (file size),
+// skipping metadata like modification time. Volumes are append-only, so it is
+// enough for durability of written needles.
+func (vol *Volume) datasync() error {
+	return unix.Fdatasync(int(vol.io.Fd()))
+}
+
 func (vol *Volume) Sync() (error) {
 	vol.wrLock.Lock()
 	defer vol.wrLock.Unlock()
 	
-	err := vol.io.Sync()
+	err := vol.datasync()
 	
 	if err != nil {
 		if vol.logger != nil {
@@ -282,6 +302,39 @@ func (vol *Volume) Sync() (error) {
 	}
 
 	return err
+}
+
+// Truncate cuts the volume back to @off and makes the new size durable.
+// It is used to discard an unfinished needle at the volume tail, so @off must lie in
+// [HeaderEnd(), current size]. The caller must guarantee that no writer appends
+// concurrently (storage holds the volume write turn) and that nobody reads beyond @off.
+func (vol *Volume) Truncate(off uint64) error {
+	vol.wrLock.Lock()
+	defer vol.wrLock.Unlock()
+
+	cursor := vol.cursor.Load()
+	if off < uint64(headerOndiskSize) || off > cursor {
+		return models.NewErrInvalidParams(fmt.Sprintf("truncate offset '%d' out of range [%d, %d]", off, headerOndiskSize, cursor))
+	}
+
+	if err := vol.io.Truncate(int64(off)); err != nil {
+		return fmt.Errorf("failed to truncate volume to '%d': %w", off, err)
+	}
+	// writes go through the fd position, so move it back as well
+	if _, err := vol.io.Seek(int64(off), io.SeekStart); err != nil {
+		return fmt.Errorf("failed to seek volume to '%d': %w", off, err)
+	}
+	vol.cursor.Store(off)
+
+	if err := vol.datasync(); err != nil {
+		return fmt.Errorf("failed to sync truncated volume: %w", err)
+	}
+	vol.sync_offset = off
+
+	if vol.logger != nil {
+		vol.logger.Info("Truncate", "offset", off, "discarded", cursor-off)
+	}
+	return nil
 }
 
 // Close waits for readers and writers termination than close io and destruct Volume

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"HaystackAtHome/internal/ss/fatal"
 	"HaystackAtHome/internal/ss/models"
 	"HaystackAtHome/internal/ss/storage/volume"
 	"container/list"
@@ -26,6 +27,7 @@ import (
 
 const (
 	volPrefix = ".volume."
+	compactPrefix = ".compact." // temporary file of volume compaction, see compaction.go
 	timeoutVolsClose = 30 * time.Second
 	timeoutWriteWaiter = 20 * time.Second
 )
@@ -35,16 +37,32 @@ type volCtx struct {
 	                     // it is very hot RWMutex, so may need research for other 
 											 // implementations if fairness will not match our workload
 	v      *volume.Volume
-	wq     *list.List // list of chans for notification of enqueued goroutines
-	off    uint64 // volume offset with enqueued write requests
+	wq     *list.List // FIFO of waiters for the volume write turn (front is the newest)
+	busy   bool   // write turn is held by some writer; protected by Wlock
+	off    uint64 // volume size plus space reserved by not yet finished writers
+	scan   *volScan // result of the scan made on open, consumed by the first ListObjects
+	               // and dropped on any volume modification; protected by Wlock
+	compacting bool // compaction of this volume is in progress; protected by Wlock
 	buf    *struct {
 		vol    bytes.Buffer  // indexed by volume Keys
 		sz     uint64   // if set to 0 then buffering is off
 	}
 }
 
+/*
+	Volume write turn.
+
+	Writes to a volume are strictly sequential: at any moment at most one writer holds
+	the write turn and appends its needle to the volume tail. Writer reserves space on
+	creation (volCtx.off) and enqueues itself, but its offset is assigned only when it
+	receives the turn, so a writer that gives up (before or after receiving the turn)
+	never shifts offsets of other writers. Holder of the turn passes it to the next waiter
+	when its needle is completely written or when it discarded its unfinished needle.
+	Invariant: when the turn is passed, the volume tail is on a needle boundary.
+*/
 type waiter struct {
-	ch    <-chan error
+	ch    chan error
+	e     *list.Element
 }
 
 // must be called not under volCtx lock
@@ -58,40 +76,50 @@ func (w *waiter) Wait(ctx context.Context) error {
 }
 
 // must be called under volCtx Wlock
-func enqueueSelf(wq *list.List) (*waiter) {
-	ch := make(chan error, 1)
-	w := &waiter{ ch: ch }
-	wq.PushFront(ch)
+func (vc *volCtx) enqueueSelf(writeSize uint64) *waiter {
+	vc.off += writeSize
+	w := &waiter{ ch: make(chan error, 1) }
+	if !vc.busy {
+		vc.busy = true
+		w.ch <- nil // turn is granted immediately
+		return w
+	}
+	w.e = vc.wq.PushFront(w)
 	return w
 }
 
-// must be called under volCtx Wlock
-func notifyNext(wq *list.List, err error) {
-	if wq.Len() == 0 {
+// passes the write turn to the oldest waiter or frees it if nobody waits.
+// must be called under volCtx Wlock by the turn holder
+func (vc *volCtx) passTurn() {
+	if vc.wq.Len() == 0 {
+		vc.busy = false
 		return
 	}
-
-	e := wq.Back()
-	ch := wq.Remove(e).(chan error)
-	ch <- err
-	close(ch)
+	w := vc.wq.Remove(vc.wq.Back()).(*waiter)
+	w.e = nil
+	w.ch <- nil
 }
 
+// removes not yet granted waiter from the queue. Returns false if the turn
+// has been already granted to @w, then caller holds the turn and its result must be read from w.ch.
 // must be called under volCtx Wlock
-func (vc *volCtx) enqueueSelf(writeSize uint64) *waiter {
-	written, _ := vc.v.Size()
-	immediateNotify := vc.off == written
-	vc.off += writeSize
-	w := enqueueSelf(vc.wq)
-	if immediateNotify {
-		notifyNext(vc.wq, nil)
+func (vc *volCtx) dequeue(w *waiter) bool {
+	if w.e == nil {
+		return false
 	}
-	return w
+	vc.wq.Remove(w.e)
+	w.e = nil
+	return true
 }
 
+// wakes all waiters with @err, used on volume close.
 // must be called under volCtx Wlock
-func (vc *volCtx) notifyNext(err error) {
-	notifyNext(vc.wq, err)
+func (vc *volCtx) drainQueue(err error) {
+	for vc.wq.Len() != 0 {
+		w := vc.wq.Remove(vc.wq.Back()).(*waiter)
+		w.e = nil
+		w.ch <- err
+	}
 }
 
 /*
@@ -133,9 +161,26 @@ type Storage struct {
 	// volCtx-s must be locked with it RWLock for modification
 	volsMtx    *sync.RWMutex 
 	vol        map[uint64]*volCtx
+
+	bg         sync.WaitGroup // background closes of volume files replaced by compaction
+
+	fatal      *fatal.Reporter // see package fatal; storage refuses all operations after fatal error
 }
 
 type Option func (*Storage)
+
+// WithFatalReporter sets the reporter shared with other SS components.
+// If not set storage creates its own one.
+func WithFatalReporter(r *fatal.Reporter) Option {
+	return func(stor *Storage) {
+		stor.fatal = r
+	}
+}
+
+// FatalReporter returns reporter used by storage.
+func (stor *Storage) FatalReporter() *fatal.Reporter {
+	return stor.fatal
+}
 
 func WithLogger(logger *slog.Logger) Option {
 	return func (stor *Storage) {
@@ -204,6 +249,9 @@ func Open(ctx context.Context, storRoot string, opts... Option) (*Storage, error
 	for _, opt := range opts {
 		opt(stor)
 	}
+	if stor.fatal == nil {
+		stor.fatal = fatal.NewReporter(stor.logger)
+	}
 
 	if err := validateOpts(stor); err != nil {
 		_ = stor.root.Close()
@@ -213,6 +261,12 @@ func Open(ctx context.Context, storRoot string, opts... Option) (*Storage, error
 	enrties, err := fs.ReadDir(stor.root.FS(), ".")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list files in storage root: %w", err)
+	}
+
+	// leftovers of compactions interrupted before their commit are garbage
+	if err := stor.removeCompactionLeftovers(enrties); err != nil {
+		_ = stor.root.Close()
+		return nil, err
 	}
 
 	for _, e := range enrties {
@@ -430,7 +484,7 @@ func (stor *Storage) openOrCreateVolUnsafe(ctx context.Context, create bool, rel
 		close(ch_)
 	}
 
-	go open_co(relpath, logg, ch)
+	stor.fatal.Go("storage volume open", func() { open_co(relpath, logg, ch) })
 
 	select {
 	case <-ctx.Done():
@@ -463,6 +517,17 @@ func (stor *Storage) openVolUnsafe(ctx context.Context, relpath string) (uint64,
 	if err != nil {
 		return 0, err
 	}
+
+	scan, err := stor.recoverVolume(ctx, vol.v)
+	if err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), timeoutVolsClose)
+		defer cancel()
+		_ = stor.closeVolUnsafe(closeCtx, vol.v)
+		return 0, fmt.Errorf("failed to recover volume '%s': %w", relpath, err)
+	}
+	vol.off, _ = vol.v.Size()
+	vol.scan = scan
+
 	stor.vol[vol.v.Header().Id] = vol
 	stor.metricsAddVol(vol.v.Header().Id, vol.off)
 	return vol.v.Header().Id, nil
@@ -482,10 +547,30 @@ func (stor *Storage) createVol(ctx context.Context, id, maxSize uint64) (uint64,
 	if err != nil {
 		return 0, err
 	}
+	// make the new volume file entry durable
+	if err := stor.syncRoot(); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), timeoutVolsClose)
+		defer cancel()
+		_ = stor.closeVolUnsafe(closeCtx, volctx.v)
+		return 0, err
+	}
 
 	stor.vol[id] = volctx
 	stor.metricsAddVol(volctx.v.Header().Id, volctx.off)
 	return volctx.v.Header().Id, nil
+}
+
+// syncRoot makes creation and removal of volume files in storage root durable.
+func (stor *Storage) syncRoot() error {
+	d, err := stor.root.Open(".")
+	if err != nil {
+		return fmt.Errorf("failed to open storage root for sync: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("failed to sync storage root: %w", err)
+	}
+	return nil
 }
 
 // must be called under write locked stor.volMtx
@@ -500,7 +585,7 @@ func (stor *Storage) closeVolUnsafe(ctx context.Context, vol *volume.Volume) err
 		close(ch_)
 	}
 
-	go close_co(vol, ch)
+	stor.fatal.Go("storage volume close", func() { close_co(vol, ch) })
 	select {
 	case <-ctx.Done():
 		return fmt.Errorf("vol '%d' close cancelled: %w", vol.Header().Id, ctx.Err())
@@ -522,9 +607,7 @@ func (stor *Storage) closeVolCtxUnsafe(ctx context.Context, volctx *volCtx) erro
 	defer volctx.lock.Unlock()
 	// TODO add buffers flush if any after buffering implementation
 
-	for volctx.wq.Len() != 0 {
-		volctx.notifyNext(os.ErrClosed)
-	}
+	volctx.drainQueue(os.ErrClosed)
 	// after async notification writers could delay their closes
 	err := stor.closeVolUnsafe(ctx, volctx.v)
 
@@ -562,6 +645,17 @@ func (stor *Storage) close(ctx context.Context) error {
 			err = _err
 		}
 		delete(stor.vol, k)
+	}
+
+	// files replaced by compaction are closed in background once their readers finish
+	bgDone := make(chan struct{})
+	stor.fatal.Go("storage close wait", func() { stor.bg.Wait(); close(bgDone) })
+	select {
+	case <-bgDone:
+	case <-ctx.Done():
+		if err == nil {
+			err = fmt.Errorf("close of replaced volume files cancelled: %w", ctx.Err())
+		}
 	}
 
 	if stor.logger != nil {
@@ -649,81 +743,26 @@ func (stor *Storage) ListObjects(ctx context.Context, volKey uint64) ([]models.O
 		return nil, models.NewErrNotFound(fmt.Sprintf("no such volume '%d' for list objects", volKey))
 	}
 
+	// the first listing after open reuses the scan made by volume recovery
+	vol.lock.Lock()
+	if scan := vol.scan; scan != nil {
+		vol.scan = nil
+		vol.lock.Unlock()
+		return scan.objs, nil
+	}
+	vol.lock.Unlock()
+
 	vol.lock.RLock()
 	defer vol.lock.RUnlock()
 
-	objs := make([]models.ObjInfo, 0)
-	opts := []needle.WithOption{}
-	if stor.csOn {
-		// add checksum checker for scaner
-		withCs := needle.WithChecksumAlg(crc64.New(crc64.MakeTable(crc64.ISO)))
-		opts = append(opts, withCs)
-	}
-	// add readahed for better performance
-	opts = append(opts, needle.WithReadahead())
-	if stor.logger != nil {
-		// add logger if it exist
-		scanner_logger := stor.logger.With("scanner", stor.volPath(volKey))
-		opts = append(opts, needle.WithLogger(scanner_logger))
-	}
-	// start with offset to skip superblock
-	opts = append(opts, needle.WithStartOffset(uint64(vol.v.HeaderEnd())))
-
-	// actual iterator creation
-	rd := vol.v.Reader()
-	it, err := needle.NewIter(ctx, rd, opts...)
-
-	checkErr := func(err error) bool {
-		return err == nil ||
-			errors.Is(err, &models.ErrObjCSMismatch{}) ||
-			errors.Is(err, &models.ErrObjValidation{})
-	}
-
+	scan, err := stor.scanVolume(ctx, vol.v)
 	if err != nil {
 		if stor.logger != nil {
-			stor.logger.Error("failed to start needle iter", "vol", stor.volPath(volKey), "err", err)
-		}
-		if err := rd.Close(); err != nil && stor.logger != nil {
-			stor.logger.Error("failed to close volume read fd", "vol", stor.volPath(volKey), "err", err)
+			stor.logger.Error("failed to list objects", "vol", stor.volPath(volKey), "err", err)
 		}
 		return nil, fmt.Errorf("failed to list objects in volume '%s': %w", stor.volPath(volKey), err)
 	}
-
-	for h, err := it.Next(ctx); checkErr(err); h, err = it.Next(ctx) {
-		if h == nil {
-			if stor.logger != nil {
-				stor.logger.Error("failed to read needle header", "vol", stor.volPath(volKey), "err", err)
-			}
-			continue
-		}
-		obj := models.ObjInfo{
-			Key: h.Key,
-			MetaSize: 0, // TODO
-			DataSize: h.DataSize,
-			Offset: it.Offset(),
-		}
-		if errors.Is(err, &models.ErrObjCSMismatch{}) {
-			obj.Flags.CsMismatched = true
-		} else if err != nil { // only ErrObjValidation case
-			// hard to deside what to do with validation errors
-			// for now just return with CsMismatched so user can decide what to do with it
-			obj.Flags.CsMismatched = true
-		}
-		obj.Flags.Deleted = needle.FlagsDeleted(h.Flags)
-		objs = append(objs, obj)
-	}
-
-	err = it.Close() // always nil in current impl
-	err = rd.Close()
-	if err != nil && stor.logger != nil {
-		stor.logger.Error("failed to close volume read fd", "vol", stor.volPath(volKey), "err", err)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to close iter over objects in volume '%s': %w", stor.volPath(volKey), err)
-	}
-
-	return objs, nil
+	return scan.objs, nil
 }
 
 func (stor *Storage) Stats(ctx context.Context) *models.StorageStats {
@@ -761,14 +800,7 @@ func (stor *Storage) Stats(ctx context.Context) *models.StorageStats {
 	return ss
 }
 
-func (stor *Storage) CompactVolume(ctx context.Context, fromKey, toKey uint64) error {
-	if stor.logger != nil {
-		stor.logger.Error("CompactVolume() is not implemented yet")
-	}
-	return &models.ErrUnimplemented{}
-}
-
-func (stor *Storage) PutObjectWriter(volKey, objKey, dataSize uint64) (io.WriteCloser, uint64, error) {
+func (stor *Storage) PutObjectWriter(volKey, objKey, dataSize uint64) (models.ObjectWriter, error) {
 	stor.volsMtx.RLock()
 	defer stor.volsMtx.RUnlock()
 
@@ -777,31 +809,34 @@ func (stor *Storage) PutObjectWriter(volKey, objKey, dataSize uint64) (io.WriteC
 		ok  bool
 	)
 	if vol, ok = stor.vol[volKey]; ok == false {
-		return nil, 0, models.NewErrNotFound(fmt.Sprintf("No volume with key '%d'", volKey))
+		return nil, models.NewErrNotFound(fmt.Sprintf("No volume with key '%d'", volKey))
 	}
 
 	vol.lock.Lock()
 	defer vol.lock.Unlock()
+	vol.scan = nil // volume is going to be modified
 
 	maxSz := vol.v.Header().MaxSize
 	if maxSz - vol.off < needle.CalcNeedleSize(dataSize) {
-		return nil, 0, io.EOF
+		return nil, io.EOF
 	}
-	
+
 	var cs hash.Hash64 = nil
 	if stor.csOn {
 		cs = crc64.New(crc64.MakeTable(crc64.ISO))
 	}
 
 	flags := needle.DefaultFlags
-	needleFd, objSz, err := needle.NewWriter(vol.v.Writer(), objKey, flags, dataSize, cs)
+	vw := vol.v.Writer()
+	needleFd, objSz, err := needle.NewWriter(vw, objKey, flags, dataSize, cs)
 
 	if err != nil {
+		_ = vw.Close()
 		if stor.logger != nil {
-			stor.logger.Error("failed to create needle writer for PutObjectWriter", "objKey", objKey, 
+			stor.logger.Error("failed to create needle writer for PutObjectWriter", "objKey", objKey,
 			                  "vol", stor.volPath(volKey),"err", err)
 		}
-		return nil, 0, fmt.Errorf("failed to create needle.Writer: %w", err)
+		return nil, fmt.Errorf("failed to create needle.Writer: %w", err)
 	}
 
 	w := vol.enqueueSelf(objSz)
@@ -813,37 +848,156 @@ func (stor *Storage) PutObjectWriter(volKey, objKey, dataSize uint64) (io.WriteC
 	return &objWriter{
 		vol: vol,
 		fd: needleFd,
+		key: objKey,
+		needleSz: objSz,
 		w: w,
 		logger: logger,
 		mLat: stor.metricsWriteLatencyObserver(volKey),
 		mSz:  stor.metricsWriteSizeObserver(volKey),
 		mWr:  stor.metricsWriteBytesCounter(volKey),
 		stor: stor,
-	}, vol.off - objSz, nil
+	}, nil
 }
 
+/*
+	objWriter lifecycle:
+	1. created: space is reserved in volCtx.off and writer is enqueued for the write turn;
+	2. first Write waits for the turn (at most timeoutWriteWaiter per call) and fixes
+	   needle offset at the current volume tail;
+	3. when the needle is completely written the turn is passed to the next writer and
+	   Close syncs the volume;
+	4. if the needle cannot be completed (Write error or Close before all data is written)
+	   the writer is aborted: unfinished needle is truncated from the volume tail, its
+	   reservation is released and the turn (if held) is passed. If writer never got the
+	   turn it just leaves the queue. Failure to truncate leaves the volume tail in unknown
+	   state, which must never be exposed to the next writer, so storage panics.
+	As any io.WriteCloser objWriter must not be used concurrently: Write and Close must not overlap.
+*/
 type objWriter struct {
 	vol       *volCtx
 	fd        io.WriteCloser
-	notified  bool
-	fdClosed  bool      // fd already closed via auto-close on fatal Write error
-	w         *waiter
+	key       uint64
+	needleSz  uint64    // reserved needle size on disk
+	w         *waiter   // non nil until the write turn is received or writer left the queue
+	hasTurn   bool      // writer holds the write turn
+	start     uint64    // needle offset, valid when the turn was received
+	done      bool      // needle completely written
+	abortErr  error     // non nil when the writer is aborted
+	fdClosed  bool
+	closed    bool
 	logger    *slog.Logger
 	mLat      prom.Observer
 	mWr       prom.Counter // bytes written
 	mSz       prom.Gauge
+	written   uint64       // bytes accounted in mSz
 	stor      *Storage // ugly, need only for prometheus error counter
 	timeSt    time.Time
 }
 
-// notifyAndCloseFd handles the write-queue notification and closes the needle
-// writer (releasing the VolumeWriter refcnt).  Idempotent: safe to call from
-// both Write (on fatal error) and Close.
-func (ow *objWriter) notifyAndCloseFd(err error) error {
-	if !ow.notified {
-		ow.vol.notifyNext(err)
-		ow.notified = true
+func (ow *objWriter) Offset() uint64 {
+	return ow.start
+}
+
+// must be called under volCtx Wlock
+func (ow *objWriter) takeTurn(err error) error {
+	ow.w = nil
+	if err != nil {
+		// volume is closing, the queue is drained and there is no turn to pass
+		return err
 	}
+	ow.hasTurn = true
+	ow.start, _ = ow.vol.v.Size()
+	ow.timeSt = time.Now()
+	return nil
+}
+
+// waits for the write turn. On ctx error writer stays in the queue.
+// must be called not under volCtx lock
+func (ow *objWriter) acquireTurn(ctx context.Context) error {
+	if ow.w == nil {
+		if ow.hasTurn {
+			return nil
+		}
+		return os.ErrClosed
+	}
+	err := ow.w.Wait(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		return err
+	}
+	ow.vol.lock.Lock()
+	defer ow.vol.lock.Unlock()
+	return ow.takeTurn(err)
+}
+
+// passTurn passes the write turn to the next writer. If volume tail is not on the
+// needle boundary the next writer would append after garbage, so the turn is never
+// passed (volume stays blocked for writes until restart) and fatal error is returned.
+// must be called under volCtx Wlock
+func (ow *objWriter) passTurn() error {
+	if !ow.hasTurn {
+		return nil
+	}
+	ow.hasTurn = false
+	cur, _ := ow.vol.v.Size()
+	want := ow.start
+	if ow.done {
+		want += ow.needleSz
+	}
+	if cur != want {
+		err := models.NewErrFatal(fmt.Errorf("volume '%d' tail is at '%d' but must be at '%d' on write turn pass (needle key '%d' at '%d')",
+			ow.vol.v.Header().Id, cur, want, ow.key, ow.start))
+		ow.stor.fatal.Report(err)
+		return err
+	}
+	ow.vol.passTurn()
+	return nil
+}
+
+// abort discards unfinished needle and releases writer resources in the volume.
+// must be called under volCtx Wlock
+func (ow *objWriter) abort(cause error) {
+	if ow.done || ow.abortErr != nil {
+		return
+	}
+	ow.abortErr = cause
+
+	if ow.w != nil {
+		if !ow.vol.dequeue(ow.w) {
+			// the turn has been granted already but writer had not taken it yet
+			_ = ow.takeTurn(<-ow.w.ch)
+		}
+		ow.w = nil
+	}
+
+	if ow.hasTurn {
+		if cur, _ := ow.vol.v.Size(); cur != ow.start {
+			if err := ow.vol.v.Truncate(ow.start); err != nil {
+				// volume tail state is unknown: never pass the turn, writes to the volume
+				// stay blocked and the tail is repaired by volume recovery after restart
+				ow.hasTurn = false
+				ow.abortErr = models.NewErrFatal(fmt.Errorf("failed to discard unfinished needle (key '%d') in volume '%d' at '%d': %w",
+					ow.key, ow.vol.v.Header().Id, ow.start, err))
+				ow.stor.fatal.Report(ow.abortErr)
+				return
+			}
+		}
+		if ow.mSz != nil && ow.written != 0 {
+			ow.mSz.Sub(float64(ow.written))
+		}
+		if err := ow.passTurn(); err != nil {
+			ow.abortErr = err
+			return
+		}
+	}
+	ow.vol.off -= ow.needleSz
+
+	if ow.logger != nil {
+		ow.logger.Warn("needle write aborted", "cause", cause)
+	}
+}
+
+// closes needle writer (releasing the VolumeWriter refcnt) exactly once.
+func (ow *objWriter) closeFd() error {
 	if ow.fdClosed {
 		return nil
 	}
@@ -857,26 +1011,28 @@ func (ow *objWriter) notifyAndCloseFd(err error) error {
 }
 
 func (ow *objWriter) Write(b []byte) (int, error) {
-	// wait when previous queued writes will complete
-	if ow.w != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), timeoutWriteWaiter)
-		defer cancel()
-		err := ow.w.Wait(ctx)
-		if errors.Is(err, context.DeadlineExceeded) {
-			return 0, err
-		}
-		ow.w = nil
-		ow.timeSt = time.Now()
+	if ow.done {
+		return 0, io.EOF
 	}
-	// RLock is sufficient here: write ordering is guaranteed by the volume's
-	// internal wrLock and the wait-queue mechanism (enqueueSelf/notifyNext).
+	if ow.abortErr != nil {
+		return 0, ow.abortErr
+	}
+
+	// wait until previous writers complete
+	ctx, cancel := context.WithTimeout(context.Background(), timeoutWriteWaiter)
+	defer cancel()
+	if err := ow.acquireTurn(ctx); err != nil {
+		return 0, err
+	}
+
+	// RLock is sufficient here: write ordering is guaranteed by the write turn.
 	// We only need to prevent concurrent RemoveVolume/Close which take Lock().
 	ow.vol.lock.RLock()
-	defer ow.vol.lock.RUnlock()
-
 	n, err := ow.fd.Write(b)
+	ow.vol.lock.RUnlock()
 
 	if n != 0 {
+		ow.written += uint64(n)
 		if ow.mSz != nil {
 			ow.mSz.Add(float64(n))
 		}
@@ -884,39 +1040,70 @@ func (ow *objWriter) Write(b []byte) (int, error) {
 			ow.mWr.Add(float64(n))
 		}
 	}
-	if err != nil {
-		if err == io.EOF {
+
+	if err == nil {
+		return n, nil
+	}
+
+	ow.vol.lock.Lock()
+	defer ow.vol.lock.Unlock()
+
+	if err == io.EOF {
+		cur, _ := ow.vol.v.Size()
+		if cur == ow.start + ow.needleSz {
 			if ow.mLat != nil {
 				ow.mLat.Observe(float64(time.Since(ow.timeSt).Milliseconds()))
 			}
 			ow.mLat = nil
-			if !ow.notified {
-				ow.vol.notifyNext(nil)
-				ow.notified = true
+			ow.done = true
+			if perr := ow.passTurn(); perr != nil {
+				ow.done = false
+				ow.abortErr = perr
+				_ = ow.closeFd()
+				return n, perr
 			}
-			return n, err
+			return n, io.EOF
 		}
-		if ow.logger != nil {
-			ow.logger.Error("Write", "err", err)
-		}
-		ow.stor.metricsAccountWriteError(ow.vol.v.Header().Id, err)
-		// Unrecoverable write error: notify the queue and auto-close the
-		// descriptor so the caller is not required to call Close() to avoid
-		// a VolumeWriter leak.
-		_ = ow.notifyAndCloseFd(err)
-		return n, fmt.Errorf("failed to write needle Writer: %w", err)
+		// needle writer finished but not all needle bytes reached the volume
+		err = fmt.Errorf("needle is incomplete: volume tail at '%d', want '%d'", cur, ow.start + ow.needleSz)
 	}
 
+	// unrecoverable write error: discard the needle and auto-close the descriptor
+	// so the caller is not required to call Close() to avoid a VolumeWriter leak.
+	if ow.logger != nil {
+		ow.logger.Error("Write", "err", err)
+	}
+	ow.stor.metricsAccountWriteError(ow.vol.v.Header().Id, err)
+	err = fmt.Errorf("failed to write needle Writer: %w", err)
+	ow.abort(err)
+	_ = ow.closeFd()
 	return n, err
 }
 
 func (ow *objWriter) Close() error {
 	ow.vol.lock.Lock()
 	defer ow.vol.lock.Unlock()
+	if ow.closed {
+		return ow.abortErr
+	}
+	ow.closed = true
+
+	if ow.abortErr != nil {
+		_ = ow.closeFd()
+		return ow.abortErr
+	}
+
+	if !ow.done {
+		ow.abort(models.NewErrObjValidation(
+			fmt.Sprintf("object '%d' write aborted: only '%d' data bytes written", ow.key, ow.written), 0))
+		_ = ow.closeFd()
+		return ow.abortErr
+	}
+
 	if ow.mLat != nil {
 		ow.mLat.Observe(float64(time.Since(ow.timeSt).Milliseconds()))
 	}
-	err := ow.notifyAndCloseFd(nil)
+	err := ow.closeFd()
 	if err != nil {
 		return fmt.Errorf("failed to close needle Writer: %w", err)
 	}
@@ -1102,6 +1289,7 @@ func (stor *Storage) MarkDeleteObject(ctx context.Context, volKey, objKey, off u
 
 	vol.lock.Lock()
 	defer vol.lock.Unlock()
+	vol.scan = nil // volume is going to be modified
 
 	_, szSynced := vol.v.Size()
 	if szSynced < needle.DataShift || szSynced - needle.DataShift < off {

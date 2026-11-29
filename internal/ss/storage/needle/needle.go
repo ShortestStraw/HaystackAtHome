@@ -170,6 +170,15 @@ type Header struct {
 	DataSize    uint64   // actual object size
 }
 
+// Alignment of needles in volume: every needle starts at offset multiple of NeedleAlignment.
+const NeedleAlignment = needleAlignment
+
+// IsHeaderMagic reports whether @b starts with needle header magic.
+// Used to look for the next needle candidate when volume is damaged.
+func IsHeaderMagic(b []byte) bool {
+	return len(b) >= 8 && binary.BigEndian.Uint64(b) == headerMagic
+}
+
 func FlagsDeleted(flags uint64) bool {
 	return flags & flagsDeleted != 0
 }

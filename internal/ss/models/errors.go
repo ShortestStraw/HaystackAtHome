@@ -2,7 +2,10 @@
 // without matching error and target fields
 package models
 
-import "strconv"
+import (
+	"errors"
+	"strconv"
+)
 
 type ErrUnimplemented struct {}
 
@@ -150,6 +153,34 @@ func (e *ErrNotFound) Is(target error) bool {
 
 func (e *ErrNotFound) Error() string {
 	return e.msg
+}
+
+// ErrFatal marks an error after which storage service cannot continue to work
+// safely and must exit. See package fatal.
+type ErrFatal struct {
+	err error
+}
+
+// NewErrFatal wraps @err as fatal. Already fatal error is returned as is.
+func NewErrFatal(err error) error {
+	var f *ErrFatal
+	if errors.As(err, &f) {
+		return err
+	}
+	return &ErrFatal{err: err}
+}
+
+func (e *ErrFatal) Is(target error) bool {
+	_, ok := target.(*ErrFatal)
+	return ok
+}
+
+func (e *ErrFatal) Error() string {
+	return "fatal: " + e.err.Error()
+}
+
+func (e *ErrFatal) Unwrap() error {
+	return e.err
 }
 
 type ErrNoMem struct {

@@ -29,10 +29,11 @@ func (oi *OInfo) From(objInfo *models.ObjInfo) *OInfo {
 }
 
 type VolInfo struct {
-	maxSize uint64
-	curSize uint64
-	volKey  uint64
-	m       map[uint64]OInfo // persistent data (already on-disk)
+	maxSize     uint64
+	curSize     uint64
+	deletedSize uint64 // data bytes of soft-deleted objects, reclaimable by compaction
+	volKey      uint64
+	m           map[uint64]OInfo // persistent data (already on-disk)
 }
 
 func newVolInfo(maxSize, volKey uint64) *VolInfo {
@@ -48,10 +49,16 @@ func (vi *VolInfo) maximumSize() uint64 { return vi.maxSize }
 func (vi *VolInfo) currentSize() uint64 { return vi.curSize }
 
 // addObj stores oi for objKey and returns the previous value (zero if new).
+// curSize accumulates every added object (volume files are append-only, so it
+// is the written data volume); deletedSize accounts objects added already deleted
+// (index rebuilt from disk after restart).
 func (vi *VolInfo) addObj(objKey uint64, oi OInfo) OInfo {
 	old, ok := vi.m[objKey]
 	vi.m[objKey] = oi
 	vi.curSize += oi.DataSize
+	if oi.Flags.Deleted {
+		vi.deletedSize += oi.DataSize
+	}
 	if ok {
 		return old
 	}
@@ -118,6 +125,86 @@ func (ot *OTable) CurrentSize(volKey uint64) uint64 {
 		return 0
 	}
 	return vi.currentSize()
+}
+
+// DeletedSize returns data bytes of soft-deleted objects of a volume (0 if not found).
+func (ot *OTable) DeletedSize(volKey uint64) uint64 {
+	vi, ok := ot.vols[volKey]
+	if !ok {
+		return 0
+	}
+	return vi.deletedSize
+}
+
+// VolumeKeys returns keys of all registered volumes in no particular order.
+func (ot *OTable) VolumeKeys() []uint64 {
+	keys := make([]uint64, 0, len(ot.vols))
+	for k := range ot.vols {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// HasVolume reports whether the volume is registered.
+func (ot *OTable) HasVolume(volKey uint64) bool {
+	_, ok := ot.vols[volKey]
+	return ok
+}
+
+// LiveOffsets returns [objKey -> Off] of not deleted objects of a volume (nil if not found).
+func (ot *OTable) LiveOffsets(volKey uint64) map[uint64]uint64 {
+	vi, ok := ot.vols[volKey]
+	if !ok {
+		return nil
+	}
+	live := make(map[uint64]uint64, len(vi.m))
+	for k, oi := range vi.m {
+		if !oi.Flags.Deleted {
+			live[k] = oi.Off
+		}
+	}
+	return live
+}
+
+// ReplaceVolume rebuilds the index of a compacted volume from the compaction result:
+// @relocs are the objects copied into the new volume file, in offset order.
+// Relocation for which @isStillLive returns true keeps its index entry at NewOff;
+// one for which it returns false but whose entry still points to this volume at
+// OldOff was deleted after the copy and is kept as deleted at NewOff (that is what
+// the new file holds). Objects not copied are dropped from the index unless the key
+// was reused by another volume meanwhile. Sizes are recomputed the same way an
+// index rebuilt from the new file would have them.
+// Returns ErrNotFound if the volume does not exist.
+func (ot *OTable) ReplaceVolume(volKey uint64, relocs []models.Relocation, isStillLive func(models.Relocation) bool) error {
+	vi, ok := ot.vols[volKey]
+	if !ok {
+		return models.NewErrNotFound("no such volume")
+	}
+	nvi := newVolInfo(vi.maxSize, volKey)
+	for _, r := range relocs {
+		if vk, ok := ot.m[r.Key]; !ok || vk != volKey {
+			continue // key was deleted here and reused by another volume
+		}
+		oi, ok := vi.m[r.Key]
+		if !ok || oi.Off != r.OldOff {
+			continue
+		}
+		oi.Off = r.NewOff
+		if !isStillLive(r) {
+			oi.Flags.Deleted = true
+		}
+		nvi.addObj(r.Key, oi)
+	}
+	for k := range vi.m {
+		if _, kept := nvi.m[k]; kept {
+			continue
+		}
+		if vk, ok := ot.m[k]; ok && vk == volKey {
+			delete(ot.m, k)
+		}
+	}
+	ot.vols[volKey] = nvi
+	return nil
 }
 
 // AddObj records obj into the given volume and returns the previous OInfo for
@@ -191,6 +278,9 @@ func (ot *OTable) MarkDeleted(key uint64) error {
 		return models.NewErrNotFound("no obj with such key")
 	}
 	oi := vi.m[key]
+	if !oi.Flags.Deleted {
+		vi.deletedSize += oi.DataSize
+	}
 	oi.Flags.Deleted = true
 	vi.m[key] = oi
 	return nil

@@ -67,7 +67,7 @@ func generateFixture() error {
 			dataSize := uint64(minSz + rng.Int63n(maxSz-minSz+1))
 			objKey := uint64(j)
 
-			wr, off, err := stor.PutObjectWriter(volKey, objKey, dataSize)
+			wr, err := stor.PutObjectWriter(volKey, objKey, dataSize)
 			if err != nil {
 				return fmt.Errorf("PutObjectWriter vol=%d obj=%d: %w", volKey, objKey, err)
 			}
@@ -98,7 +98,7 @@ func generateFixture() error {
 					Flags:    needle.DefaultFlags,
 					DataSize: dataSize,
 				},
-				Off: off,
+				Off: wr.Offset(),
 			}
 		}
 		desc[volKey] = entries

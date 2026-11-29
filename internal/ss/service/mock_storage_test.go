@@ -59,8 +59,8 @@ func (m *mockStorage) RemoveVolume(_ context.Context, _ uint64) error {
 	return &models.ErrUnimplemented{}
 }
 
-func (m *mockStorage) CompactVolume(_ context.Context, _, _ uint64) error {
-	return &models.ErrUnimplemented{}
+func (m *mockStorage) BeginCompaction(_ context.Context, _ uint64, _ func(models.ObjInfo) bool) (models.Compaction, error) {
+	return nil, &models.ErrUnimplemented{}
 }
 
 func (m *mockStorage) ListVolumes(_ context.Context) ([]models.Volume, error) {
@@ -104,32 +104,36 @@ func (w *mockWriter) Write(b []byte) (int, error) {
 	return w.buf.Write(b)
 }
 
+// Close mirrors storage contract: an incomplete object is discarded and
+// ErrObjValidation is returned.
 func (w *mockWriter) Close() error {
-	// Store exactly size bytes (zero-pad if service padToFull wrote fewer than size
-	// because buf may contain real bytes padded by the service layer).
-	data := make([]byte, w.size)
-	copy(data, w.buf.Bytes())
+	if uint64(w.buf.Len()) != w.size {
+		return models.NewErrObjValidation("mock: incomplete object write aborted", 0)
+	}
 
 	w.stor.mu.Lock()
 	defer w.stor.mu.Unlock()
 	v := w.stor.vols[w.volKey]
+	w.off = v.nextOff
+	v.nextOff += w.size
 	v.objs[w.key] = &mockObj{
 		info: models.ObjInfo{Key: w.key, DataSize: w.size, Offset: w.off},
-		data: data,
+		data: bytes.Clone(w.buf.Bytes()),
 	}
 	return nil
 }
 
-func (m *mockStorage) PutObjectWriter(volKey, objKey, dataSize uint64) (io.WriteCloser, uint64, error) {
+func (w *mockWriter) Offset() uint64 {
+	return w.off
+}
+
+func (m *mockStorage) PutObjectWriter(volKey, objKey, dataSize uint64) (models.ObjectWriter, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	v, ok := m.vols[volKey]
-	if !ok {
-		return nil, 0, models.NewErrNotFound("no such volume")
+	if _, ok := m.vols[volKey]; !ok {
+		return nil, models.NewErrNotFound("no such volume")
 	}
-	off := v.nextOff
-	v.nextOff += dataSize
-	return &mockWriter{stor: m, volKey: volKey, key: objKey, size: dataSize, off: off}, off, nil
+	return &mockWriter{stor: m, volKey: volKey, key: objKey, size: dataSize}, nil
 }
 
 func (m *mockStorage) GetObjectReader(volKey, objKey, _ uint64) (io.ReadCloser, error) {

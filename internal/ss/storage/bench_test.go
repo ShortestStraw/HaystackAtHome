@@ -104,7 +104,7 @@ func benchWriteObj(
 	randBuf []byte,
 	bufOff *int,
 ) (uint64, error) {
-	wr, _, err := stor.PutObjectWriter(volKey, key, sz)
+	wr, err := stor.PutObjectWriter(volKey, key, sz)
 	if err != nil {
 		return 0, err
 	}
@@ -163,7 +163,7 @@ func benchFillVol(
 		sz := benchLNSize(rng)
 		key := firstKey + uint64(i)
 
-		wr, off, err := stor.PutObjectWriter(volKey, key, sz)
+		wr, err := stor.PutObjectWriter(volKey, key, sz)
 		if err == io.EOF {
 			fmt.Fprintf(os.Stderr, "    vol=%d: volume full at object %d (wrote %.1f MiB)\n",
 				volKey, i, float64(totalWritten)/(1<<20))
@@ -198,7 +198,7 @@ func benchFillVol(
 			b.Fatalf("benchFillVol Close vol=%d key=%d: %v", volKey, key, err)
 		}
 
-		objs = append(objs, benchObjMeta{Key: key, Off: off, Size: sz})
+		objs = append(objs, benchObjMeta{Key: key, Off: wr.Offset(), Size: sz})
 		totalWritten += written
 	}
 	return objs
