@@ -1,0 +1,221 @@
+openapi: 3.1.0
+info:
+  title: HaystackAtHome Photo API
+  version: 1.0.0
+  summary: Write-once photo storage served by the HaystackAtHome API gateway (GW).
+  description: |
+    Photos are immutable objects addressed by a numeric key. The gateway routes
+    every request to the storage node that owns the key (consistent hashing).
+
+    ## Authentication
+    Every photo API request is signed with HMAC-SHA256 over the canonical request:
+
+    ```
+    <HTTP method>\n
+    <path>\n
+    x-date:<RFC 3339 / ISO 8601 UTC time>\n
+    AccessKey:<access key>\n
+    [Content-Type:<content type>\n       # PUT only
+     Etag:<md5 hex of the body>\n]       # PUT only
+    ```
+
+    The hex encoded signature is sent in the `Signature` header. Requests whose
+    `x-date` differs from the server time by more than 15 minutes are rejected.
+    See `cmd/client/client.sh` for a reference implementation.
+
+    ## Probes
+    `/healthz` and `/readyz` are not signed and are not part of the business API.
+servers:
+  - url: http://localhost:8080
+    description: Local docker compose deployment
+tags:
+  - name: photos
+    description: Photo upload, download, deletion and listing
+  - name: probes
+    description: Liveness and readiness of the gateway
+
+components:
+  securitySchemes:
+    accessKey:
+      type: apiKey
+      in: header
+      name: AccessKey
+      description: Access key of the client (MVP has a single key)
+    signature:
+      type: apiKey
+      in: header
+      name: Signature
+      description: HMAC-SHA256 hex signature of the canonical request
+  parameters:
+    Key:
+      name: key
+      in: path
+      required: true
+      description: Photo key, decimal unsigned 64-bit integer
+      schema:
+        type: string
+        pattern: '^[0-9]{1,20}$'
+        example: '1234567890'
+    XDate:
+      name: x-date
+      in: header
+      required: true
+      description: Request time, part of the signed canonical request
+      schema:
+        type: string
+        format: date-time
+  responses:
+    BadRequest:
+      description: Malformed request (missing headers, bad key, size mismatch)
+    Unauthorized:
+      description: Signature does not match the request
+    RequestTimeout:
+      description: x-date is too far from the server time
+    NotFound:
+      description: Photo does not exist or was deleted
+    InternalError:
+      description: Storage failure
+    Unavailable:
+      description: Storage node owning the key is unavailable
+  schemas:
+    Readiness:
+      type: object
+      required: [status, storage_nodes]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        storage_nodes:
+          type: object
+          description: Storage node endpoint -> "ok" or the error of the check
+          additionalProperties:
+            type: string
+      example:
+        status: ready
+        storage_nodes:
+          ss1:50051: ok
+          ss2:50052: ok
+
+security:
+  - accessKey: []
+    signature: []
+
+paths:
+  /:
+    get:
+      tags: [photos]
+      operationId: listPhotos
+      summary: List keys of all stored photos
+      parameters:
+        - $ref: '#/components/parameters/XDate'
+      responses:
+        '200':
+          description: Keys of live photos on all storage nodes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: integer
+                  format: uint64
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /{key}:
+    parameters:
+      - $ref: '#/components/parameters/Key'
+      - $ref: '#/components/parameters/XDate'
+    put:
+      tags: [photos]
+      operationId: uploadPhoto
+      summary: Upload a photo
+      description: Photos are write-once, uploading an existing live key fails.
+      parameters:
+        - name: Etag
+          in: header
+          required: true
+          description: MD5 hex of the body, part of the signed canonical request
+          schema: {type: string}
+        - name: Content-Length
+          in: header
+          required: true
+          schema: {type: integer, minimum: 1, maximum: 5242880}
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary, maxLength: 5242880}
+          image/*:
+            schema: {type: string, format: binary, maxLength: 5242880}
+      responses:
+        '200': {description: Photo is durably stored}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
+        '413': {description: Photo is larger than 5 MiB}
+        '500': {$ref: '#/components/responses/InternalError'}
+    get:
+      tags: [photos]
+      operationId: downloadPhoto
+      summary: Download a photo
+      responses:
+        '200':
+          description: Photo content
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    delete:
+      tags: [photos]
+      operationId: deletePhoto
+      summary: Delete a photo
+      description: Deletion is soft, space is reclaimed later by volume compaction.
+      responses:
+        '200': {description: Photo is deleted}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '408': {$ref: '#/components/responses/RequestTimeout'}
+        '500': {$ref: '#/components/responses/InternalError'}
+
+  /healthz:
+    get:
+      tags: [probes]
+      operationId: liveness
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Process is alive and serving HTTP
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, const: ok}
+
+  /readyz:
+    get:
+      tags: [probes]
+      operationId: readiness
+      summary: Readiness probe
+      description: Ready when every storage node of the hash ring answers.
+      security: []
+      responses:
+        '200':
+          description: Gateway is ready to serve the photo API
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Readiness'}
+        '503':
+          description: At least one storage node is unreachable
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Readiness'}

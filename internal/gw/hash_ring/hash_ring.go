@@ -55,6 +55,14 @@ func (self *HashRing) GetServer(idx int) transport.SSClient {
 	return self.servers[self.keys[idx]].Client
 }
 
+// GetEndpoint returns the endpoint of the storage node at @idx, "" if out of range.
+func (self *HashRing) GetEndpoint(idx int) string {
+	if len(self.keys) == 0 || idx < 0 || idx >= len(self.keys) {
+		return ""
+	}
+	return self.servers[self.keys[idx]].Endpoint
+}
+
 func NewMd5Ring(conMap *ConnectionMap) *HashRing {
 	return newGenericHashRing(conMap, md5Hash)
 }

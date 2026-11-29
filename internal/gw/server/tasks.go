@@ -56,7 +56,7 @@ func GetTaskType(r *http.Request) TaskType {
 	if path != "" {
 		_, err := strconv.ParseUint(path, 10, 64)
 		if err != nil {
-			slog.Error("GetTaskType", "Error while parsing object path", err)
+			slog.ErrorContext(r.Context(), "GetTaskType", "Error while parsing object path", err)
 			return UnknownTask
 		}
 	} else {
@@ -118,14 +118,14 @@ func PutTask(task *Task, w http.ResponseWriter, r *http.Request) {
 
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		slog.Error("PutTask", "Read body error", err)
+		slog.ErrorContext(r.Context(), "PutTask", "Read body error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
 	defer r.Body.Close()
 	if int64(len(body)) != r.ContentLength {
-		slog.Error("PutTask", "Read body error", "Data size mismatch")
+		slog.ErrorContext(r.Context(), "PutTask", "Read body error", "Data size mismatch")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -133,12 +133,12 @@ func PutTask(task *Task, w http.ResponseWriter, r *http.Request) {
 	path := parseObjectPath(r.RequestURI)
 	key, _ := strconv.ParseUint(path, 10, 64)
 	client := task.Server.hashRing.ChooseServer(int(key))
-	ctx, cancel := context.WithTimeout(context.Background(), ResponseTout)
+	ctx, cancel := context.WithTimeout(r.Context(), ResponseTout)
 	defer cancel()
 
 	stream, err := client.PutObj(ctx)
 	if err != nil {
-		slog.Error("PutTask", "Put object stream error", err)
+		slog.ErrorContext(r.Context(), "PutTask", "Put object stream error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -149,7 +149,7 @@ func PutTask(task *Task, w http.ResponseWriter, r *http.Request) {
 			Size: uint64(len(body)),
 		}},
 	}); err != nil {
-		slog.Error("PutTask", "Send initial msg error", err)
+		slog.ErrorContext(r.Context(), "PutTask", "Send initial msg error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -157,13 +157,13 @@ func PutTask(task *Task, w http.ResponseWriter, r *http.Request) {
 	if err := stream.Send(&transport.PutObjReq{
 		Data: &transport.PutObjReq_Chunk{Chunk: body},
 	}); err != nil {
-		slog.Error("PutTask", "Send data error", err)
+		slog.ErrorContext(r.Context(), "PutTask", "Send data error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
 	if _, err := stream.CloseAndRecv(); err != nil {
-		slog.Error("PutTask", "Close stream error", err)
+		slog.ErrorContext(r.Context(), "PutTask", "Close stream error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -189,12 +189,12 @@ func GetTask(task *Task, w http.ResponseWriter, r *http.Request) {
 	path := parseObjectPath(r.RequestURI)
 	key, _ := strconv.ParseUint(path, 10, 64)
 	client := task.Server.hashRing.ChooseServer(int(key))
-	ctx, cancel := context.WithTimeout(context.Background(), ResponseTout)
+	ctx, cancel := context.WithTimeout(r.Context(), ResponseTout)
 	defer cancel()
 
 	stream, err := client.GetObj(ctx, &transport.GetObjReq{Key: uint64(key)})
 	if err != nil {
-		slog.Error("GetTask", "Get object stream error", err)
+		slog.ErrorContext(r.Context(), "GetTask", "Get object stream error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -211,20 +211,20 @@ func GetTask(task *Task, w http.ResponseWriter, r *http.Request) {
 			if ok {
 				switch st.Code() {
 				case codes.NotFound:
-					slog.Error("GetTask", "Get object stream error", "Object not found")
+					slog.ErrorContext(r.Context(), "GetTask", "Get object stream error", "Object not found")
 					w.WriteHeader(http.StatusNotFound)
 					return
 				case codes.Unavailable:
-					slog.Error("GetTask", "Get object stream error", "Unavailable")
+					slog.ErrorContext(r.Context(), "GetTask", "Get object stream error", "Unavailable")
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				default:
-					slog.Error("GetTask", "Get object stream error", st.Message(), "error code", st.Code())
+					slog.ErrorContext(r.Context(), "GetTask", "Get object stream error", st.Message(), "error code", st.Code())
 					w.WriteHeader(http.StatusInternalServerError)
 					return
 				}
 			}
-			slog.Error("GetTask", "Get object stream error", err)
+			slog.ErrorContext(r.Context(), "GetTask", "Get object stream error", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -236,7 +236,7 @@ func GetTask(task *Task, w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if size != uint64(len(buf.Bytes())) {
-		slog.Error("GetTask", "Data length mismatch on", path, "key", key)
+		slog.ErrorContext(r.Context(), "GetTask", "Data length mismatch on", path, "key", key)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -259,7 +259,7 @@ func DeleteTask(task *Task, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), ResponseTout)
+	ctx, cancel := context.WithTimeout(r.Context(), ResponseTout)
 	defer cancel()
 
 	path := parseObjectPath(r.RequestURI)
@@ -270,16 +270,16 @@ func DeleteTask(task *Task, w http.ResponseWriter, r *http.Request) {
 		if ok {
 			switch st.Code() {
 			case codes.NotFound:
-				slog.Info("DeleteTask", "object not found", key)
+				slog.InfoContext(r.Context(), "DeleteTask", "object not found", key)
 				w.WriteHeader(http.StatusNotFound)
 				return
 			default:
-				slog.Error("DeleteTask", "error message", st.Message(), "error code", st.Code())
+				slog.ErrorContext(r.Context(), "DeleteTask", "error message", st.Message(), "error code", st.Code())
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
 		}
-		slog.Error("DeleteTask", "Delete object error", err)
+		slog.ErrorContext(r.Context(), "DeleteTask", "Delete object error", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -291,13 +291,14 @@ func (srv *HaystackServer) CreateTask(r *http.Request) (*Task, error) {
 		put key, get key, delete key (simple crud for test)
 	*/
 	taskType := GetTaskType(r)
-	slog.Debug("Create Task", "task type", taskType.String())
+	slog.DebugContext(r.Context(), "Create Task", "task type", taskType.String())
 	handler, ok := hsHandlers[taskType]
 	if !ok {
 		return nil, ErrNoSuchTask
 	}
 	key := r.Header.Values("AccessKey")
 	if len(key) != 1 {
+		srv.metricsOrNil().recordAuthFailure(r.Context(), AuthMissingCredentials)
 		return nil, api.ErrBadRequest
 	}
 
@@ -329,7 +330,7 @@ func ListTask(task *Task, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), ResponseTout)
+	ctx, cancel := context.WithTimeout(r.Context(), ResponseTout)
 	defer cancel()
 
 	idx := 0
@@ -337,7 +338,7 @@ func ListTask(task *Task, w http.ResponseWriter, r *http.Request) {
 	for client := task.Server.hashRing.GetServer(idx); client != nil; client = task.Server.hashRing.GetServer(idx) {
 		stream, err := client.GetObjsMap(ctx, &transport.GetObjsMapReq{})
 		if err != nil {
-			slog.Error("List task", "service unavailable", err)
+			slog.ErrorContext(r.Context(), "List task", "service unavailable", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -348,7 +349,7 @@ func ListTask(task *Task, w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			if err != nil {
-				slog.Error("List task", "service unavailable", err)
+				slog.ErrorContext(r.Context(), "List task", "service unavailable", err)
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -360,7 +361,7 @@ func ListTask(task *Task, w http.ResponseWriter, r *http.Request) {
 	}
 	jsonData, err := json.Marshal(keys)
 	if err != nil {
-		slog.Error("List task", "error while converting data", err)
+		slog.ErrorContext(r.Context(), "List task", "error while converting data", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}

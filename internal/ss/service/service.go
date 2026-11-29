@@ -2,6 +2,8 @@ package service
 
 import (
 	"HaystackAtHome/internal/ss/fatal"
+
+	"go.opentelemetry.io/otel/metric"
 	"HaystackAtHome/internal/ss/models"
 	"HaystackAtHome/internal/ss/service/accumulator"
 	"HaystackAtHome/internal/ss/service/allocator"
@@ -57,7 +59,9 @@ type Service struct {
 
 	testBeforeCommit func()       // test hook called by CompactVolume between the copy and the commit
 
-	fatal      *fatal.Reporter    // see package fatal; service refuses all operations after fatal error
+	fatal      *fatal.Reporter    // see package fatal: unrecoverable errors are reported there
+	meter      metric.Meter       // nil: global meter provider
+	metrics    *serviceMetrics    // see metrics.go
 }
 
 type Option func(s *Service)
@@ -146,6 +150,9 @@ func New(ctx context.Context, stor models.Storage, opts ...Option) (*Service, er
 	}
 
 	s.objs = otable.New()
+	if err := s.initMetrics(); err != nil {
+		return nil, err
+	}
 
 	if s.uid == 0 {
 		val, err := rand.Int(rand.Reader, big.NewInt(1<<62))
@@ -285,7 +292,7 @@ func (s *Service) GetObjsMap(ctx context.Context) ([]models.ObjMeta, error) {
 	}
 
 	if s.logg != nil {
-		s.logg.Info("GetObjsMap", "num", len(metas))
+		s.logg.InfoContext(ctx, "GetObjsMap", "num", len(metas))
 	}
 
 	return metas, nil
@@ -308,7 +315,7 @@ func (s *Service) PutObj(ctx context.Context, objKey, dataSize uint64) (io.Write
 	if ext, err := s.objs.LookupExt(objKey); err == nil && !ext.Flags.Deleted {
 		s.objsLock.Unlock()
 		if s.logg != nil {
-			s.logg.Error("PutObj object exists", "key", objKey)
+			s.logg.ErrorContext(ctx, "PutObj object exists", "key", objKey)
 		}
 		return nil, models.NewErrExists(fmt.Sprintf("object with key=%d already exists", objKey))
 	}
@@ -323,7 +330,7 @@ func (s *Service) PutObj(ctx context.Context, objKey, dataSize uint64) (io.Write
 	if !ok {
 		s.objsLock.Unlock()
 		if s.logg != nil {
-			s.logg.Error("no volume available for write", "sealed", len(s.sealed))
+			s.logg.ErrorContext(ctx, "no volume available for write", "sealed", len(s.sealed))
 		}
 		return nil, models.NewErrNoMem("no volume available for write")
 	}
@@ -334,7 +341,7 @@ func (s *Service) PutObj(ctx context.Context, objKey, dataSize uint64) (io.Write
 	if maxSize < used || maxSize-used < dataSize {
 		s.objsLock.Unlock()
 		if s.logg != nil {
-			s.logg.Error("no free space", "vol", volKey, "need", dataSize)
+			s.logg.ErrorContext(ctx, "no free space", "vol", volKey, "need", dataSize)
 		}
 		return nil, models.NewErrNoMem("no free space left")
 	}
@@ -406,6 +413,7 @@ func (s *Service) Stop(ctx context.Context) error {
 	// Stop background compaction first: a compaction it started is cancelled and
 	// finishes below together with the writers.
 	s.stopCompactionLoop()
+	s.stopMetrics()
 
 	// Drain all in-flight writers and compactions before the caller shuts down storage.
 	done := make(chan struct{})

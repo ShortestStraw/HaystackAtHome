@@ -6,16 +6,16 @@ import (
 	"net/netip"
 )
 
-// Config holds parameters for the gRPC and prometheus servers.
+// Config holds parameters for the gRPC server and the HTTP probes server.
 type Config struct {
-	Addr          string `toml:"address"` // ip:port
-	PromAddr      string `toml:"prometheus"` // ip:port
+	Addr     string `toml:"address"` // gRPC ip:port
+	HTTPAddr string `toml:"http"`    // ip:port of /healthz and /readyz, probes are off if empty
 }
 
 func DefaultConfig() Config {
 	return Config{
-		Addr: "",
-		PromAddr: "",
+		Addr:     "",
+		HTTPAddr: "",
 	}
 }
 
@@ -28,12 +28,12 @@ func (cfg *Config) Validate() error {
 		return models.NewErrInvalidParams(fmt.Sprintf("service address parsing error: %s", err.Error()))
 	}
 
-	if cfg.PromAddr == "" {
+	if cfg.HTTPAddr == "" {
 		return nil
 	}
 
-	if _, err := netip.ParseAddrPort(cfg.PromAddr); err != nil {
-		return models.NewErrInvalidParams(fmt.Sprintf("service prometheus address parsing error: %s", err.Error()))
+	if _, err := netip.ParseAddrPort(cfg.HTTPAddr); err != nil {
+		return models.NewErrInvalidParams(fmt.Sprintf("service http address parsing error: %s", err.Error()))
 	}
 
 	return nil
