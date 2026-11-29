@@ -155,15 +155,19 @@ func (stor *Storage) resync(ctx context.Context, rd models.ReadAtCloser, volKey,
 
 // scanVolume scans the whole volume collecting valid needles and skipping damaged regions.
 func (stor *Storage) scanVolume(ctx context.Context, v *volume.Volume) (*volScan, error) {
+	rd := v.Reader()
+	defer rd.Close()
+	return stor.scanVolumeWith(ctx, v, rd)
+}
+
+// scanVolumeWith is scanVolume reading through @rd (a reader of @v, possibly wrapped).
+func (stor *Storage) scanVolumeWith(ctx context.Context, v *volume.Volume, rd models.ReadAtCloser) (*volScan, error) {
 	volKey := v.Header().Id
 	size, _ := v.Size()
 	res := &volScan{
 		objs:     make([]models.ObjInfo, 0),
 		validEnd: uint64(v.HeaderEnd()),
 	}
-
-	rd := v.Reader()
-	defer rd.Close()
 
 	pos := res.validEnd
 	for pos < size {

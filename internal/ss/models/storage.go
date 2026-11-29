@@ -67,6 +67,31 @@ type StorageStats struct {
 	WriteBufferSzs   int
 }
 
+// Relocation describes where a needle copied by compaction lives in the new volume file.
+type Relocation struct {
+	Key      uint64
+	OldOff   uint64 // needle offset in the source volume file
+	NewOff   uint64 // needle offset in the compacted volume file
+	DataSize uint64
+}
+
+// Compaction is an in-progress volume compaction returned by Storage.BeginCompaction.
+// Exactly one of Commit (successful) or Abort must finish it.
+type Compaction interface {
+	// Relocations returns copied needles in offset order. Valid until Commit or Abort.
+	Relocations() []Relocation
+
+	// Commit atomically replaces the source volume file with the compacted one.
+	// Needles for which @isStillLive returns false (deleted after they were copied)
+	// are marked deleted in the new file first. Must be called while the caller blocks
+	// index changes of this volume, so that @isStillLive and the swapped volume agree.
+	// On error the source volume is untouched and the caller must Abort.
+	Commit(ctx context.Context, isStillLive func(Relocation) bool) error
+
+	// Abort removes the temporary file. Idempotent, no-op after successful Commit.
+	Abort() error
+}
+
 type StorageMetrics struct {
 	TotalOps         *prom.CounterVec // labels: {<volumeKey>, [read|write|delete|datasync]} count
 
@@ -113,10 +138,15 @@ type Storage interface {
 	// return objects meta info for specified volume, see ObjMeta
 	ListObjects(ctx context.Context, volKey uint64) ([]ObjInfo, error)
 
-	// Moves volume needles from @fromKey volume to @toKey volume, skipping deleted needles.
+	// BeginCompaction starts online compaction of volume @volKey: needles for which
+	// @isLive returns true are copied, in offset order, into a new file of the same
+	// volume key and the new file is synced once. The source volume stays fully
+	// readable and deletable meanwhile. Caller must guarantee that nothing is written
+	// to the volume from BeginCompaction until Compaction.Commit or Abort returns.
 	//
-	// TODO returns reference on struct with progress counters (atomics or prom)
-	CompactVolume(ctx context.Context, fromKey, toKey uint64) error
+	// Only one compaction per volume may be in progress, otherwise ErrExists is returned.
+	// On ctx cancellation the temporary file is removed and ctx error is returned.
+	BeginCompaction(ctx context.Context, volKey uint64, isLive func(ObjInfo) bool) (Compaction, error)
 
 	// PutObjectWriter creates ObjectWriter to which object data must be written.
 	// It reserves space for the object in the volume, but the object position is

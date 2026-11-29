@@ -26,6 +26,7 @@ import (
 
 const (
 	volPrefix = ".volume."
+	compactPrefix = ".compact." // temporary file of volume compaction, see compaction.go
 	timeoutVolsClose = 30 * time.Second
 	timeoutWriteWaiter = 20 * time.Second
 )
@@ -40,6 +41,7 @@ type volCtx struct {
 	off    uint64 // volume size plus space reserved by not yet finished writers
 	scan   *volScan // result of the scan made on open, consumed by the first ListObjects
 	               // and dropped on any volume modification; protected by Wlock
+	compacting bool // compaction of this volume is in progress; protected by Wlock
 	buf    *struct {
 		vol    bytes.Buffer  // indexed by volume Keys
 		sz     uint64   // if set to 0 then buffering is off
@@ -158,6 +160,8 @@ type Storage struct {
 	// volCtx-s must be locked with it RWLock for modification
 	volsMtx    *sync.RWMutex 
 	vol        map[uint64]*volCtx
+
+	bg         sync.WaitGroup // background closes of volume files replaced by compaction
 }
 
 type Option func (*Storage)
@@ -238,6 +242,12 @@ func Open(ctx context.Context, storRoot string, opts... Option) (*Storage, error
 	enrties, err := fs.ReadDir(stor.root.FS(), ".")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list files in storage root: %w", err)
+	}
+
+	// leftovers of compactions interrupted before their commit are garbage
+	if err := stor.removeCompactionLeftovers(enrties); err != nil {
+		_ = stor.root.Close()
+		return nil, err
 	}
 
 	for _, e := range enrties {
@@ -618,6 +628,17 @@ func (stor *Storage) close(ctx context.Context) error {
 		delete(stor.vol, k)
 	}
 
+	// files replaced by compaction are closed in background once their readers finish
+	bgDone := make(chan struct{})
+	go func() { stor.bg.Wait(); close(bgDone) }()
+	select {
+	case <-bgDone:
+	case <-ctx.Done():
+		if err == nil {
+			err = fmt.Errorf("close of replaced volume files cancelled: %w", ctx.Err())
+		}
+	}
+
 	if stor.logger != nil {
 		if err != nil {
 			stor.logger.Info("Volumes closed with errors")
@@ -758,13 +779,6 @@ func (stor *Storage) Stats(ctx context.Context) *models.StorageStats {
 		vol.lock.RUnlock()
 	}
 	return ss
-}
-
-func (stor *Storage) CompactVolume(ctx context.Context, fromKey, toKey uint64) error {
-	if stor.logger != nil {
-		stor.logger.Error("CompactVolume() is not implemented yet")
-	}
-	return &models.ErrUnimplemented{}
 }
 
 func (stor *Storage) PutObjectWriter(volKey, objKey, dataSize uint64) (models.ObjectWriter, error) {

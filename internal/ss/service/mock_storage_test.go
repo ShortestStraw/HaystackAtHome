@@ -59,8 +59,8 @@ func (m *mockStorage) RemoveVolume(_ context.Context, _ uint64) error {
 	return &models.ErrUnimplemented{}
 }
 
-func (m *mockStorage) CompactVolume(_ context.Context, _, _ uint64) error {
-	return &models.ErrUnimplemented{}
+func (m *mockStorage) BeginCompaction(_ context.Context, _ uint64, _ func(models.ObjInfo) bool) (models.Compaction, error) {
+	return nil, &models.ErrUnimplemented{}
 }
 
 func (m *mockStorage) ListVolumes(_ context.Context) ([]models.Volume, error) {

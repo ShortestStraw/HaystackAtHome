@@ -34,7 +34,9 @@ const (
 	maxPendingReads = 128
 )
 
-// Storage service volume.$i ondisk header. Big endian. Must be @volumeHeaderOndiskSize bytes long in raw format
+// Storage service volume.$i ondisk header. Big endian. Must be @volumeHeaderOndiskSize bytes long in raw format.
+// Reserved[0] holds the volume generation (see Header.Generation); volumes written before
+// generations were introduced have it zeroed, which is a valid generation 0.
 type headerOndisk struct {
 	Magic     uint64     `struc:"uint64,big"`
 	Id        uint64     `struc:"uint64,big"`
@@ -77,13 +79,17 @@ type Header struct {
 	Id        uint64
 	MaxSize   uint64
 	Version   uint32
+	// Generation is incremented every time the volume file is rewritten (compaction),
+	// so a file of the same volume key can be told from its predecessor. Stored in Reserved[0].
+	Generation uint32
 }
 
 func headerFrom(headerOndisk *headerOndisk) (header Header) {
 	return Header{
-		Id:        headerOndisk.Id,
-		MaxSize:   headerOndisk.MaxSize,
-		Version:   headerOndisk.Version,
+		Id:         headerOndisk.Id,
+		MaxSize:    headerOndisk.MaxSize,
+		Version:    headerOndisk.Version,
+		Generation: headerOndisk.Reserved[0],
 	}
 }
 
@@ -168,6 +174,12 @@ func Open(path string, logger *slog.Logger) (*Volume, error) {
 
 // Creates new volume file, filled its header and return new *Volume instance 
 func CreateAndOpen(path string, id uint64, maxSize uint64, logger *slog.Logger) (*Volume, error) {
+	return CreateAndOpenGen(path, id, maxSize, 0, logger)
+}
+
+// CreateAndOpenGen is CreateAndOpen with explicit volume generation (see Header.Generation).
+// Used when a volume is rewritten so the new file supersedes the old one.
+func CreateAndOpenGen(path string, id uint64, maxSize uint64, generation uint32, logger *slog.Logger) (*Volume, error) {
 	if path == "" || path == "." || path == ".." {
 		return nil, models.NewErrInvalidParams(fmt.Sprintf("invalid path '%s'", path))
 	}
@@ -195,7 +207,7 @@ func CreateAndOpen(path string, id uint64, maxSize uint64, logger *slog.Logger) 
 		Version: currentVersion,
 		Id: id,
 		MaxSize: maxSize,
-		Reserved: [3]uint32{0, 0, 0},
+		Reserved: [3]uint32{generation, 0, 0},
 	}
 
 	if err = validateHeader(headerOndisk); err != nil {
