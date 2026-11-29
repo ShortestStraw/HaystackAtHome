@@ -29,7 +29,7 @@ func New(cfg Config, svc models.Service, logg *slog.Logger) (*Server, error) {
 		svc:  svc,
 		cfg:  cfg,
 		logg: logg,
-		gs:   grpc.NewServer(),
+		gs:   grpc.NewServer(grpc.StatsHandler(&connLogger{log: logg})),
 	}
 	transport.RegisterSSServer(s.gs, s)
 	return s, nil

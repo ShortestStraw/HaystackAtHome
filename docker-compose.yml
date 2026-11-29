@@ -1,11 +1,9 @@
 version: '3.8'
 
 services:
-  # 🗄️ Storage Service 1
   ss1:
     image: haystack
     container_name: haystack-ss-1
-    # ⚠️ Замените флаги на те, что принимает ваш бинарник ss
     command:  |
       /bin/bash -c "
       cat > config.toml << EOF
@@ -50,10 +48,9 @@ services:
     networks:
       - haystack-net
     ports:
-      - "50051:50051" # gRPC порт (можно убрать в продакшене)
+      - "50051:50051"
     restart: unless-stopped
 
-  # 🗄️ Storage Service 2
   ss2:
     image: haystack
     container_name: haystack-ss-2
@@ -104,7 +101,6 @@ services:
       - "50052:50052"
     restart: unless-stopped
 
-  # 🌐 Gateway Service 1
   gw1:
     image: haystack
     container_name: haystack-gw-1
@@ -129,7 +125,7 @@ services:
       gw -config ./config.toml -log-level 3 -name alpha
       "
     ports:
-      - "8080:8080" # HTTP порт для клиентов
+      - "8080:8080"
     depends_on:
       - ss1
       - ss2
@@ -137,7 +133,6 @@ services:
       - haystack-net
     restart: unless-stopped
 
-  # 🌐 Gateway Service 2
   # gw2:
   #   image: haystack
   #   container_name: haystack-gw-2

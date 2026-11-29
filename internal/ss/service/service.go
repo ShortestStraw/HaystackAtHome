@@ -248,6 +248,11 @@ func (s *Service) PutObj(ctx context.Context, objKey, dataSize uint64) (io.Write
 		return nil, models.NewErrInvalidParams("service not initialized, call InitObjTable first")
 	}
 
+	if dataSize == 0 {
+		s.objsLock.Unlock()
+		return nil, models.NewErrInvalidParams("cannot write object without data")
+	}
+
 	// Reject live duplicates; allow re-put of soft-deleted keys.
 	if ext, err := s.objs.LookupExt(objKey); err == nil && !ext.Flags.Deleted {
 		s.objsLock.Unlock()

@@ -715,7 +715,7 @@ func (stor *Storage) ListObjects(ctx context.Context, volKey uint64) ([]models.O
 
 	err = it.Close() // always nil in current impl
 	err = rd.Close()
-	if stor.logger != nil {
+	if err != nil && stor.logger != nil {
 		stor.logger.Error("failed to close volume read fd", "vol", stor.volPath(volKey), "err", err)
 	}
 
