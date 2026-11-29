@@ -3,8 +3,10 @@ apiVersion: 1
 providers:
   - name: haystack
     orgId: 1
+    # same folder (by title) as the alert rules of provisioning/alerting/rules.yaml;
+    # alerting is provisioned first, a fixed folderUid here would create a second
+    # "HaystackAtHome" folder
     folder: HaystackAtHome
-    folderUid: haystack
     type: file
     disableDeletion: true
     allowUiUpdates: false

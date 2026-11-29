@@ -590,9 +590,6 @@
           "noData": false,
           "normal": false,
           "error": true
-        },
-        "folder": {
-          "uid": "haystack"
         }
       }
     },
