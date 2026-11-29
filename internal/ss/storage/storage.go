@@ -38,6 +38,8 @@ type volCtx struct {
 	wq     *list.List // FIFO of waiters for the volume write turn (front is the newest)
 	busy   bool   // write turn is held by some writer; protected by Wlock
 	off    uint64 // volume size plus space reserved by not yet finished writers
+	scan   *volScan // result of the scan made on open, consumed by the first ListObjects
+	               // and dropped on any volume modification; protected by Wlock
 	buf    *struct {
 		vol    bytes.Buffer  // indexed by volume Keys
 		sz     uint64   // if set to 0 then buffering is off
@@ -486,6 +488,17 @@ func (stor *Storage) openVolUnsafe(ctx context.Context, relpath string) (uint64,
 	if err != nil {
 		return 0, err
 	}
+
+	scan, err := stor.recoverVolume(ctx, vol.v)
+	if err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), timeoutVolsClose)
+		defer cancel()
+		_ = stor.closeVolUnsafe(closeCtx, vol.v)
+		return 0, fmt.Errorf("failed to recover volume '%s': %w", relpath, err)
+	}
+	vol.off, _ = vol.v.Size()
+	vol.scan = scan
+
 	stor.vol[vol.v.Header().Id] = vol
 	stor.metricsAddVol(vol.v.Header().Id, vol.off)
 	return vol.v.Header().Id, nil
@@ -505,10 +518,30 @@ func (stor *Storage) createVol(ctx context.Context, id, maxSize uint64) (uint64,
 	if err != nil {
 		return 0, err
 	}
+	// make the new volume file entry durable
+	if err := stor.syncRoot(); err != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), timeoutVolsClose)
+		defer cancel()
+		_ = stor.closeVolUnsafe(closeCtx, volctx.v)
+		return 0, err
+	}
 
 	stor.vol[id] = volctx
 	stor.metricsAddVol(volctx.v.Header().Id, volctx.off)
 	return volctx.v.Header().Id, nil
+}
+
+// syncRoot makes creation and removal of volume files in storage root durable.
+func (stor *Storage) syncRoot() error {
+	d, err := stor.root.Open(".")
+	if err != nil {
+		return fmt.Errorf("failed to open storage root for sync: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("failed to sync storage root: %w", err)
+	}
+	return nil
 }
 
 // must be called under write locked stor.volMtx
@@ -670,81 +703,26 @@ func (stor *Storage) ListObjects(ctx context.Context, volKey uint64) ([]models.O
 		return nil, models.NewErrNotFound(fmt.Sprintf("no such volume '%d' for list objects", volKey))
 	}
 
+	// the first listing after open reuses the scan made by volume recovery
+	vol.lock.Lock()
+	if scan := vol.scan; scan != nil {
+		vol.scan = nil
+		vol.lock.Unlock()
+		return scan.objs, nil
+	}
+	vol.lock.Unlock()
+
 	vol.lock.RLock()
 	defer vol.lock.RUnlock()
 
-	objs := make([]models.ObjInfo, 0)
-	opts := []needle.WithOption{}
-	if stor.csOn {
-		// add checksum checker for scaner
-		withCs := needle.WithChecksumAlg(crc64.New(crc64.MakeTable(crc64.ISO)))
-		opts = append(opts, withCs)
-	}
-	// add readahed for better performance
-	opts = append(opts, needle.WithReadahead())
-	if stor.logger != nil {
-		// add logger if it exist
-		scanner_logger := stor.logger.With("scanner", stor.volPath(volKey))
-		opts = append(opts, needle.WithLogger(scanner_logger))
-	}
-	// start with offset to skip superblock
-	opts = append(opts, needle.WithStartOffset(uint64(vol.v.HeaderEnd())))
-
-	// actual iterator creation
-	rd := vol.v.Reader()
-	it, err := needle.NewIter(ctx, rd, opts...)
-
-	checkErr := func(err error) bool {
-		return err == nil ||
-			errors.Is(err, &models.ErrObjCSMismatch{}) ||
-			errors.Is(err, &models.ErrObjValidation{})
-	}
-
+	scan, err := stor.scanVolume(ctx, vol.v)
 	if err != nil {
 		if stor.logger != nil {
-			stor.logger.Error("failed to start needle iter", "vol", stor.volPath(volKey), "err", err)
-		}
-		if err := rd.Close(); err != nil && stor.logger != nil {
-			stor.logger.Error("failed to close volume read fd", "vol", stor.volPath(volKey), "err", err)
+			stor.logger.Error("failed to list objects", "vol", stor.volPath(volKey), "err", err)
 		}
 		return nil, fmt.Errorf("failed to list objects in volume '%s': %w", stor.volPath(volKey), err)
 	}
-
-	for h, err := it.Next(ctx); checkErr(err); h, err = it.Next(ctx) {
-		if h == nil {
-			if stor.logger != nil {
-				stor.logger.Error("failed to read needle header", "vol", stor.volPath(volKey), "err", err)
-			}
-			continue
-		}
-		obj := models.ObjInfo{
-			Key: h.Key,
-			MetaSize: 0, // TODO
-			DataSize: h.DataSize,
-			Offset: it.Offset(),
-		}
-		if errors.Is(err, &models.ErrObjCSMismatch{}) {
-			obj.Flags.CsMismatched = true
-		} else if err != nil { // only ErrObjValidation case
-			// hard to deside what to do with validation errors
-			// for now just return with CsMismatched so user can decide what to do with it
-			obj.Flags.CsMismatched = true
-		}
-		obj.Flags.Deleted = needle.FlagsDeleted(h.Flags)
-		objs = append(objs, obj)
-	}
-
-	err = it.Close() // always nil in current impl
-	err = rd.Close()
-	if err != nil && stor.logger != nil {
-		stor.logger.Error("failed to close volume read fd", "vol", stor.volPath(volKey), "err", err)
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to close iter over objects in volume '%s': %w", stor.volPath(volKey), err)
-	}
-
-	return objs, nil
+	return scan.objs, nil
 }
 
 func (stor *Storage) Stats(ctx context.Context) *models.StorageStats {
@@ -803,6 +781,7 @@ func (stor *Storage) PutObjectWriter(volKey, objKey, dataSize uint64) (models.Ob
 
 	vol.lock.Lock()
 	defer vol.lock.Unlock()
+	vol.scan = nil // volume is going to be modified
 
 	maxSz := vol.v.Header().MaxSize
 	if maxSz - vol.off < needle.CalcNeedleSize(dataSize) {
@@ -1253,6 +1232,7 @@ func (stor *Storage) MarkDeleteObject(ctx context.Context, volKey, objKey, off u
 
 	vol.lock.Lock()
 	defer vol.lock.Unlock()
+	vol.scan = nil // volume is going to be modified
 
 	_, szSynced := vol.v.Size()
 	if szSynced < needle.DataShift || szSynced - needle.DataShift < off {

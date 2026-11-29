@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/lunixbochs/struc"
+	"golang.org/x/sys/unix"
 )
 
 type HeaderValidationError struct {
@@ -262,11 +263,18 @@ func (vol *Volume) Size() (unsyced, synced uint64) { return vol.cursor.Load(), v
 // length of ondisk VolumeHeader
 func (vol *Volume) HeaderEnd() (int) { return headerOndiskSize }
 
+// datasync flushes volume data and metadata needed to read it back (file size),
+// skipping metadata like modification time. Volumes are append-only, so it is
+// enough for durability of written needles.
+func (vol *Volume) datasync() error {
+	return unix.Fdatasync(int(vol.io.Fd()))
+}
+
 func (vol *Volume) Sync() (error) {
 	vol.wrLock.Lock()
 	defer vol.wrLock.Unlock()
 	
-	err := vol.io.Sync()
+	err := vol.datasync()
 	
 	if err != nil {
 		if vol.logger != nil {
@@ -306,7 +314,7 @@ func (vol *Volume) Truncate(off uint64) error {
 	}
 	vol.cursor.Store(off)
 
-	if err := vol.io.Sync(); err != nil {
+	if err := vol.datasync(); err != nil {
 		return fmt.Errorf("failed to sync truncated volume: %w", err)
 	}
 	vol.sync_offset = off
