@@ -306,9 +306,12 @@ func (c *compaction) Commit(ctx context.Context, isStillLive func(models.Relocat
 	if err := os.Rename(rootDir+"/"+compactName(c.volKey), rootDir+"/"+volName(c.volKey)); err != nil {
 		return fmt.Errorf("failed to rename compaction file over volume: %w", err)
 	}
+	var fatalErr error
 	if err := stor.syncRoot(); err != nil {
-		// rename may or may not be durable, the next open may see either file
-		panic(fmt.Sprintf("storage: failed to sync storage root after compaction of volume '%d' replaced its file: %v", c.volKey, err))
+		// rename may or may not be durable, the next open may see either file, so storage
+		// cannot continue. The swap below still keeps memory consistent with the renamed file.
+		fatalErr = models.NewErrFatal(fmt.Errorf("failed to sync storage root after compaction of volume '%d' replaced its file: %w", c.volKey, err))
+		stor.fatal.Report(fatalErr)
 	}
 
 	newSize, _ := c.tmp.Size()
@@ -322,12 +325,15 @@ func (c *compaction) Commit(ctx context.Context, isStillLive func(models.Relocat
 
 	// 5. the old file is unlinked, close it when in-flight readers release it
 	stor.bg.Add(1)
-	go func() {
+	stor.fatal.Go("storage close of replaced volume", func() {
 		defer stor.bg.Done()
 		if err := old.Close(); err != nil && stor.logger != nil {
 			stor.logger.Error("failed to close replaced volume file", "vol", stor.volPath(c.volKey), "err", err)
 		}
-	}()
+	})
+	if fatalErr != nil {
+		return fatalErr
+	}
 
 	if stor.logger != nil {
 		stor.logger.Info("compaction committed", "vol", stor.volPath(c.volKey),

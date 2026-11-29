@@ -92,17 +92,17 @@ func (s *Service) CompactVolume(ctx context.Context, volKey uint64) error {
 
 	// 2. drain: wait until writers issued before the ticket have closed
 	turn := make(chan struct{})
-	go func() {
+	s.fatal.Go("compaction drain wait", func() {
 		vq.waitTurn(ticket)
 		close(turn)
-	}()
+	})
 	select {
 	case <-ctx.Done():
 		// the ticket must still be released in queue order, do it when it comes
-		go func() {
+		s.fatal.Go("compaction ticket release", func() {
 			<-turn
 			vq.release()
-		}()
+		})
 		unseal()
 		return ctx.Err()
 	case <-turn:
@@ -153,11 +153,11 @@ func (s *Service) CompactVolume(ctx context.Context, volKey uint64) error {
 	deletedSize := s.objs.DeletedSize(volKey)
 	s.objsLock.Unlock()
 	if err != nil {
-		// the volume file is already replaced, index of this volume is stale until restart
-		if s.logg != nil {
-			s.logg.Error("compaction committed but index update failed", "vol", volKey, "err", err)
-		}
-		return fmt.Errorf("failed to update index after compaction of volume %d: %w", volKey, err)
+		// the volume file is already replaced and the index does not match it: service
+		// cannot continue, the index is rebuilt from volume files on restart
+		err = models.NewErrFatal(fmt.Errorf("index update failed after compaction of volume %d replaced its file: %w", volKey, err))
+		s.fatal.Report(err)
+		return err
 	}
 
 	if s.logg != nil {
@@ -176,7 +176,7 @@ func (s *Service) startCompactionLoop() {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.bgCancel = cancel
 	s.bgDone = make(chan struct{})
-	go s.compactionLoop(ctx)
+	s.fatal.Go("background compaction loop", func() { s.compactionLoop(ctx) })
 	if s.logg != nil {
 		s.logg.Info("background compaction enabled", "interval", s.compactCfg.interval,
 			"threshold", s.compactCfg.threshold, "minBytes", s.compactCfg.minBytes)

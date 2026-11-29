@@ -2,6 +2,7 @@ package app
 
 import (
 	conf "HaystackAtHome/internal/ss/config"
+	"HaystackAtHome/internal/ss/fatal"
 	"HaystackAtHome/internal/ss/models"
 	"HaystackAtHome/internal/ss/server"
 	"HaystackAtHome/internal/ss/service"
@@ -9,21 +10,30 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"time"
 )
+
+// fatalExitTimeout bounds graceful shutdown after a fatal error, then the process exits immediately.
+var fatalExitTimeout = 30 * time.Second
 
 type App struct {
 	logger   *slog.Logger
 	stor     models.Storage
 	service  models.Service
 	server   models.Server
+	fatal    *fatal.Reporter
+	exit     func(code int) // os.Exit, replaced in tests
 }
 
 func FromConfig(ctx context.Context, logger *slog.Logger, cfg *conf.Config) (*App, error) {
 	if logger == nil {
-		return nil, models.NewErrInvalidParams("app must be started with configured logger")	
+		return nil, models.NewErrInvalidParams("app must be started with configured logger")
 	}
+
+	// shared by all components, a reported fatal error makes the app exit (see Run)
+	rep := fatal.NewReporter(logger.With("fatal", true))
 
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("failed to validate config: %v", err)	
@@ -41,6 +51,7 @@ func FromConfig(ctx context.Context, logger *slog.Logger, cfg *conf.Config) (*Ap
 	}
 
 	opts = append(opts, storage.WithLogger(logger.With("storage", cfg.Storage.RootDir)))
+	opts = append(opts, storage.WithFatalReporter(rep))
 
 	storageMetrics := storage.NewDefaultStorageMetrics()
 	if cfg.Server.PromAddr != "" {
@@ -81,6 +92,7 @@ func FromConfig(ctx context.Context, logger *slog.Logger, cfg *conf.Config) (*Ap
 	}
 
 	svcOpts = append(svcOpts, service.WithLogger(logger.With("svc", "run")))
+	svcOpts = append(svcOpts, service.WithFatalReporter(rep))
 	svcOpts = append(svcOpts, service.WithServiceFeatures(
 		models.ServiceFeatures{Checksum: cfg.Storage.Checksumming},
 	))
@@ -105,7 +117,7 @@ func FromConfig(ctx context.Context, logger *slog.Logger, cfg *conf.Config) (*Ap
 		return nil, fmt.Errorf("failed to init object table: %v", err)
 	}
 
-	srv, err := server.New(cfg.Server, svc, logger.With("server", cfg.Server.Addr))
+	srv, err := server.New(cfg.Server, svc, logger.With("server", cfg.Server.Addr), rep)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create server: %v", err)
 	}
@@ -115,16 +127,39 @@ func FromConfig(ctx context.Context, logger *slog.Logger, cfg *conf.Config) (*Ap
 		stor:    stor,
 		service: svc,
 		server:  srv,
+		fatal:   rep,
+		exit:    os.Exit,
 	}, nil
 }
 
+// Run serves until @ctx is cancelled or a fatal error is reported, then shuts the
+// app down. After a fatal error it returns the fatal error, so the caller must exit
+// with non-zero code; if the graceful shutdown does not finish in fatalExitTimeout
+// the process exits immediately with code 1.
 func (app *App) Run(ctx context.Context) error {
-	exit_ctx, cancel := context.WithTimeout(context.Background(), time.Second * 30)
-	defer cancel()
-	err := app.server.ListenAndServe(ctx)
+	srvCtx, stopServing := context.WithCancel(ctx)
+	defer stopServing()
+
+	app.fatal.Go("fatal error watcher", func() {
+		select {
+		case <-app.fatal.Done():
+			app.logger.Error("shutting down after fatal error", "timeout", fatalExitTimeout)
+			time.AfterFunc(fatalExitTimeout, func() {
+				app.logger.Error("graceful shutdown after fatal error did not finish in time, exiting immediately")
+				app.exit(1)
+			})
+			stopServing()
+		case <-srvCtx.Done():
+		}
+	})
+
+	err := app.server.ListenAndServe(srvCtx)
 	if err != nil {
 		app.logger.Error("failed shutdown server", "err", err)
 	}
+
+	exit_ctx, cancel := context.WithTimeout(context.Background(), time.Second * 30)
+	defer cancel()
 
 	if err1 := app.service.Stop(exit_ctx); err1 != nil {
 		app.logger.Error("failed shutdown service", "err", err1)
@@ -134,5 +169,9 @@ func (app *App) Run(ctx context.Context) error {
 		app.logger.Error("failed shutdown storage", "err", err2)
 	}
 
+	// also catches a fatal error reported during shutdown
+	if ferr := app.fatal.Err(); ferr != nil {
+		return ferr
+	}
 	return err
 }

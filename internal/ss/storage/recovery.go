@@ -161,7 +161,16 @@ func (stor *Storage) scanVolume(ctx context.Context, v *volume.Volume) (*volScan
 }
 
 // scanVolumeWith is scanVolume reading through @rd (a reader of @v, possibly wrapped).
+// Fatal errors of the scanner (recovered panics) are reported.
 func (stor *Storage) scanVolumeWith(ctx context.Context, v *volume.Volume, rd models.ReadAtCloser) (*volScan, error) {
+	scan, err := stor.scanVolumeUnreported(ctx, v, rd)
+	if errors.Is(err, &models.ErrFatal{}) {
+		stor.fatal.Report(err)
+	}
+	return scan, err
+}
+
+func (stor *Storage) scanVolumeUnreported(ctx context.Context, v *volume.Volume, rd models.ReadAtCloser) (*volScan, error) {
 	volKey := v.Header().Id
 	size, _ := v.Size()
 	res := &volScan{

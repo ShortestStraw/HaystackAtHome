@@ -1,6 +1,7 @@
 package service
 
 import (
+	"HaystackAtHome/internal/ss/fatal"
 	"HaystackAtHome/internal/ss/models"
 	"HaystackAtHome/internal/ss/service/accumulator"
 	"HaystackAtHome/internal/ss/service/allocator"
@@ -55,9 +56,24 @@ type Service struct {
 	bgDone     chan struct{}      // closed when the background compaction loop exits
 
 	testBeforeCommit func()       // test hook called by CompactVolume between the copy and the commit
+
+	fatal      *fatal.Reporter    // see package fatal; service refuses all operations after fatal error
 }
 
 type Option func(s *Service)
+
+// WithFatalReporter sets the reporter shared with other SS components. If not set,
+// service uses the reporter of storage (if storage exposes it) or creates its own one.
+func WithFatalReporter(r *fatal.Reporter) Option {
+	return func(s *Service) {
+		s.fatal = r
+	}
+}
+
+// FatalReporter returns reporter used by service.
+func (s *Service) FatalReporter() *fatal.Reporter {
+	return s.fatal
+}
 
 func WithLogger(logg *slog.Logger) Option {
 	return func(s *Service) {
@@ -120,6 +136,13 @@ func New(ctx context.Context, stor models.Storage, opts ...Option) (*Service, er
 
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.fatal == nil {
+		if fr, ok := stor.(interface{ FatalReporter() *fatal.Reporter }); ok && fr.FatalReporter() != nil {
+			s.fatal = fr.FatalReporter()
+		} else {
+			s.fatal = fatal.NewReporter(s.logg)
+		}
 	}
 
 	s.objs = otable.New()
@@ -386,7 +409,7 @@ func (s *Service) Stop(ctx context.Context) error {
 
 	// Drain all in-flight writers and compactions before the caller shuts down storage.
 	done := make(chan struct{})
-	go func() { s.wg.Wait(); close(done) }()
+	s.fatal.Go("service stop wait", func() { s.wg.Wait(); close(done) })
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

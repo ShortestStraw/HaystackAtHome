@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"HaystackAtHome/internal/ss/fatal"
 	"HaystackAtHome/internal/ss/models"
 	"HaystackAtHome/internal/ss/storage/volume"
 	"container/list"
@@ -162,9 +163,24 @@ type Storage struct {
 	vol        map[uint64]*volCtx
 
 	bg         sync.WaitGroup // background closes of volume files replaced by compaction
+
+	fatal      *fatal.Reporter // see package fatal; storage refuses all operations after fatal error
 }
 
 type Option func (*Storage)
+
+// WithFatalReporter sets the reporter shared with other SS components.
+// If not set storage creates its own one.
+func WithFatalReporter(r *fatal.Reporter) Option {
+	return func(stor *Storage) {
+		stor.fatal = r
+	}
+}
+
+// FatalReporter returns reporter used by storage.
+func (stor *Storage) FatalReporter() *fatal.Reporter {
+	return stor.fatal
+}
 
 func WithLogger(logger *slog.Logger) Option {
 	return func (stor *Storage) {
@@ -232,6 +248,9 @@ func Open(ctx context.Context, storRoot string, opts... Option) (*Storage, error
 
 	for _, opt := range opts {
 		opt(stor)
+	}
+	if stor.fatal == nil {
+		stor.fatal = fatal.NewReporter(stor.logger)
 	}
 
 	if err := validateOpts(stor); err != nil {
@@ -465,7 +484,7 @@ func (stor *Storage) openOrCreateVolUnsafe(ctx context.Context, create bool, rel
 		close(ch_)
 	}
 
-	go open_co(relpath, logg, ch)
+	stor.fatal.Go("storage volume open", func() { open_co(relpath, logg, ch) })
 
 	select {
 	case <-ctx.Done():
@@ -566,7 +585,7 @@ func (stor *Storage) closeVolUnsafe(ctx context.Context, vol *volume.Volume) err
 		close(ch_)
 	}
 
-	go close_co(vol, ch)
+	stor.fatal.Go("storage volume close", func() { close_co(vol, ch) })
 	select {
 	case <-ctx.Done():
 		return fmt.Errorf("vol '%d' close cancelled: %w", vol.Header().Id, ctx.Err())
@@ -630,7 +649,7 @@ func (stor *Storage) close(ctx context.Context) error {
 
 	// files replaced by compaction are closed in background once their readers finish
 	bgDone := make(chan struct{})
-	go func() { stor.bg.Wait(); close(bgDone) }()
+	stor.fatal.Go("storage close wait", func() { stor.bg.Wait(); close(bgDone) })
 	select {
 	case <-bgDone:
 	case <-ctx.Done():
@@ -910,22 +929,28 @@ func (ow *objWriter) acquireTurn(ctx context.Context) error {
 	return ow.takeTurn(err)
 }
 
+// passTurn passes the write turn to the next writer. If volume tail is not on the
+// needle boundary the next writer would append after garbage, so the turn is never
+// passed (volume stays blocked for writes until restart) and fatal error is returned.
 // must be called under volCtx Wlock
-func (ow *objWriter) passTurn() {
+func (ow *objWriter) passTurn() error {
 	if !ow.hasTurn {
-		return
+		return nil
 	}
+	ow.hasTurn = false
 	cur, _ := ow.vol.v.Size()
 	want := ow.start
 	if ow.done {
 		want += ow.needleSz
 	}
 	if cur != want {
-		panic(fmt.Sprintf("storage: volume '%d' tail is at '%d' but must be at '%d' on write turn pass (needle key '%d' at '%d')",
+		err := models.NewErrFatal(fmt.Errorf("volume '%d' tail is at '%d' but must be at '%d' on write turn pass (needle key '%d' at '%d')",
 			ow.vol.v.Header().Id, cur, want, ow.key, ow.start))
+		ow.stor.fatal.Report(err)
+		return err
 	}
-	ow.hasTurn = false
 	ow.vol.passTurn()
+	return nil
 }
 
 // abort discards unfinished needle and releases writer resources in the volume.
@@ -947,14 +972,22 @@ func (ow *objWriter) abort(cause error) {
 	if ow.hasTurn {
 		if cur, _ := ow.vol.v.Size(); cur != ow.start {
 			if err := ow.vol.v.Truncate(ow.start); err != nil {
-				panic(fmt.Sprintf("storage: failed to discard unfinished needle (key '%d') in volume '%d' at '%d': %v",
+				// volume tail state is unknown: never pass the turn, writes to the volume
+				// stay blocked and the tail is repaired by volume recovery after restart
+				ow.hasTurn = false
+				ow.abortErr = models.NewErrFatal(fmt.Errorf("failed to discard unfinished needle (key '%d') in volume '%d' at '%d': %w",
 					ow.key, ow.vol.v.Header().Id, ow.start, err))
+				ow.stor.fatal.Report(ow.abortErr)
+				return
 			}
 		}
 		if ow.mSz != nil && ow.written != 0 {
 			ow.mSz.Sub(float64(ow.written))
 		}
-		ow.passTurn()
+		if err := ow.passTurn(); err != nil {
+			ow.abortErr = err
+			return
+		}
 	}
 	ow.vol.off -= ow.needleSz
 
@@ -1023,7 +1056,12 @@ func (ow *objWriter) Write(b []byte) (int, error) {
 			}
 			ow.mLat = nil
 			ow.done = true
-			ow.passTurn()
+			if perr := ow.passTurn(); perr != nil {
+				ow.done = false
+				ow.abortErr = perr
+				_ = ow.closeFd()
+				return n, perr
+			}
 			return n, io.EOF
 		}
 		// needle writer finished but not all needle bytes reached the volume
@@ -1049,6 +1087,11 @@ func (ow *objWriter) Close() error {
 		return ow.abortErr
 	}
 	ow.closed = true
+
+	if ow.abortErr != nil {
+		_ = ow.closeFd()
+		return ow.abortErr
+	}
 
 	if !ow.done {
 		ow.abort(models.NewErrObjValidation(

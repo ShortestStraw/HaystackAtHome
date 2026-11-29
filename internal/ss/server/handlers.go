@@ -173,6 +173,9 @@ func (s *Server) DelObj(ctx context.Context, req *transport.DelObjReq) (*transpo
 // toStatus maps service-layer errors to gRPC status codes.
 func toStatus(err error) error {
 	switch {
+	case errors.Is(err, &models.ErrFatal{}):
+		// storage service is exiting, client should retry elsewhere or later
+		return status.Errorf(codes.Unavailable, "%v", err)
 	case errors.Is(err, &models.ErrNotFound{}):
 		return status.Errorf(codes.NotFound, "%v", err)
 	case errors.Is(err, &models.ErrExists{}):
