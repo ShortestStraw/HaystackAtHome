@@ -22,7 +22,6 @@ import (
 	"log/slog"
 	"os"
 
-	prom "github.com/prometheus/client_golang/prometheus"
 )
 
 const (
@@ -296,167 +295,6 @@ func (stor *Storage) volPath(volKey uint64) string {
 	return stor.root.Name() + "/" + fmt.Sprintf("%s%d", volPrefix, volKey)
 }
 
-func (stor *Storage) metricsAddVol(volKey, size uint64) {
-	if stor.metrics != nil {
-		if stor.metrics.Sizes != nil {
-			label := stor.volPath(volKey)
-			stor.metrics.Sizes.WithLabelValues(label).Set(float64(size))
-		}
-	}
-}
-
-func (stor *Storage) metricsRemoveVol(volKey uint64) {
-	if stor.metrics != nil {
-		if stor.metrics.Sizes != nil {
-			label := stor.volPath(volKey)
-			stor.metrics.Sizes.DeleteLabelValues(label)
-		}
-	}
-}
-
-func (stor *Storage) metricsAccountWriter(volKey uint64) {
-	if stor.metrics != nil {
-		if stor.metrics.TotalOps != nil {
-			volLabel := stor.volPath(volKey)
-			stor.metrics.TotalOps.WithLabelValues(volLabel, "write").Inc()
-		}
-	}
-}
-
-func (stor *Storage) metricsAccountReader(volKey uint64) {
-	if stor.metrics != nil {
-		if stor.metrics.TotalOps != nil {
-			volLabel := stor.volPath(volKey)
-			stor.metrics.TotalOps.WithLabelValues(volLabel, "read").Inc()
-		}
-	}
-}
-
-func (stor *Storage) metricsAccountSync(volKey uint64) {
-	if stor.metrics != nil {
-		if stor.metrics.TotalOps != nil {
-			volLabel := stor.volPath(volKey)
-			stor.metrics.TotalOps.WithLabelValues(volLabel, "sync").Inc()
-		}
-	}
-}
-
-func (stor *Storage) metricsAccountDelete(volKey uint64) {
-	if stor.metrics != nil {
-		if stor.metrics.TotalOps != nil {
-			volLabel := stor.volPath(volKey)
-			stor.metrics.TotalOps.WithLabelValues(volLabel, "delete").Inc()
-		}
-	}
-}
-
-func (stor *Storage) metricsWriteLatencyObserver(volKey uint64) prom.Observer {
-	if stor.metrics != nil {
-		if stor.metrics.Latencies != nil {
-			volLabel := stor.volPath(volKey)
-			return stor.metrics.Latencies.WithLabelValues(volLabel, "write")
-		}
-	}
-	return nil
-}
-
-func (stor *Storage) metricsWriteSizeObserver(volKey uint64) prom.Gauge {
-	if stor.metrics != nil {
-		if stor.metrics.Sizes != nil {
-			label := stor.volPath(volKey)
-			return stor.metrics.Sizes.WithLabelValues(label)
-		}
-	}
-	return nil
-}
-
-func (stor *Storage) metricsWriteBytesCounter(volKey uint64) prom.Counter {
-	if stor.metrics != nil {
-		if stor.metrics.TotalWriteBytes != nil {
-			label := stor.volPath(volKey)
-			return stor.metrics.TotalWriteBytes.WithLabelValues(label)
-		}
-	}
-	return nil
-}
-
-func (stor *Storage) metricsReadLatencyObserver(volKey uint64) prom.Observer {
-	if stor.metrics != nil {
-		if stor.metrics.Latencies != nil {
-			volLabel := stor.volPath(volKey)
-			return stor.metrics.Latencies.WithLabelValues(volLabel, "read")
-		}
-	}
-	return nil
-}
-
-func (stor *Storage) metricsReadBytesCounter(volKey uint64) prom.Counter {
-	if stor.metrics != nil {
-		if stor.metrics.TotalReadBytes != nil {
-			label := stor.volPath(volKey)
-			return stor.metrics.TotalReadBytes.WithLabelValues(label)
-		}
-	}
-	return nil
-}
-
-func (stor *Storage) metricsDeleteLatencyObserver(volKey uint64) prom.Observer {
-	if stor.metrics != nil {
-		if stor.metrics.Latencies != nil {
-			volLabel := stor.volPath(volKey)
-			return stor.metrics.Latencies.WithLabelValues(volLabel, "delete")
-		}
-	}
-	return nil
-}
-
-func (stor *Storage) metricsSyncLatencyObserver(volKey uint64) prom.Observer {
-	if stor.metrics != nil {
-		if stor.metrics.Latencies != nil {
-			volLabel := stor.volPath(volKey)
-			return stor.metrics.Latencies.WithLabelValues(volLabel, "sync")
-		}
-	}
-	return nil
-}
-
-func (stor *Storage) metricsAccountError(vec *prom.CounterVec, volKey uint64, op string, err error) {
-	if vec == nil || err == nil {
-		return
-	}
-	volLabel := stor.volPath(volKey)
-	var errLabel string
-	if s, ok := err.(fmt.Stringer); ok == true {
-		errLabel = s.String()
-	} else {
-		errLabel = fmt.Sprintf("%T", err)
-	}
-	vec.WithLabelValues(volLabel, op, errLabel).Inc()
-}
-
-func (stor *Storage) metricsAccountWriteError(volKey uint64, err error) {
-	if stor.metrics != nil {
-		stor.metricsAccountError(stor.metrics.Errors, volKey, "write", err)
-	}
-}
-
-func (stor *Storage) metricsAccountReadError(volKey uint64, err error) {
-	if stor.metrics != nil {
-		stor.metricsAccountError(stor.metrics.Errors, volKey, "read", err)
-	}
-}
-
-func (stor *Storage) metricsAccountDeleteError(volKey uint64, err error) {
-	if stor.metrics != nil {
-		stor.metricsAccountError(stor.metrics.Errors, volKey, "delete", err)
-	}
-}
-
-func (stor *Storage) metricsAccountSyncError(volKey uint64, err error) {
-	if stor.metrics != nil {
-		stor.metricsAccountError(stor.metrics.Errors, volKey, "sync", err)
-	}
-}
 type open_co_ctx struct{
 	vol  *volume.Volume
 	err  error
@@ -529,7 +367,6 @@ func (stor *Storage) openVolUnsafe(ctx context.Context, relpath string) (uint64,
 	vol.scan = scan
 
 	stor.vol[vol.v.Header().Id] = vol
-	stor.metricsAddVol(vol.v.Header().Id, vol.off)
 	return vol.v.Header().Id, nil
 }
 
@@ -556,7 +393,6 @@ func (stor *Storage) createVol(ctx context.Context, id, maxSize uint64) (uint64,
 	}
 
 	stor.vol[id] = volctx
-	stor.metricsAddVol(volctx.v.Header().Id, volctx.off)
 	return volctx.v.Header().Id, nil
 }
 
@@ -624,7 +460,6 @@ func (stor *Storage) closeVol(ctx context.Context, volKey uint64) error {
 	}
 	err := stor.closeVolCtxUnsafe(ctx, volctx)
 	delete(stor.vol, volKey)
-	stor.metricsRemoveVol(volKey)
 	return err
 }
 
@@ -840,7 +675,6 @@ func (stor *Storage) PutObjectWriter(volKey, objKey, dataSize uint64) (models.Ob
 	}
 
 	w := vol.enqueueSelf(objSz)
-	stor.metricsAccountWriter(volKey)
 	var logger *slog.Logger = nil
 	if stor.logger != nil {
 		logger = stor.logger.With("needleWriter", objKey)
@@ -853,7 +687,7 @@ func (stor *Storage) PutObjectWriter(volKey, objKey, dataSize uint64) (models.Ob
 		w: w,
 		logger: logger,
 		mLat: stor.metricsWriteLatencyObserver(volKey),
-		mSz:  stor.metricsWriteSizeObserver(volKey),
+		mSz:  nil,
 		mWr:  stor.metricsWriteBytesCounter(volKey),
 		stor: stor,
 	}, nil
@@ -886,11 +720,11 @@ type objWriter struct {
 	fdClosed  bool
 	closed    bool
 	logger    *slog.Logger
-	mLat      prom.Observer
-	mWr       prom.Counter // bytes written
-	mSz       prom.Gauge
+	mLat      observer
+	mWr       counter // bytes written
+	mSz       interface{ Add(float64); Sub(float64) } // unused, volume usage is observed by service
 	written   uint64       // bytes accounted in mSz
-	stor      *Storage // ugly, need only for prometheus error counter
+	stor      *Storage // ugly, need only for error metrics
 	timeSt    time.Time
 }
 
@@ -960,6 +794,7 @@ func (ow *objWriter) abort(cause error) {
 		return
 	}
 	ow.abortErr = cause
+	ow.stor.metricsAbortedWrite(ow.vol.v.Header().Id)
 
 	if ow.w != nil {
 		if !ow.vol.dequeue(ow.w) {
@@ -1052,7 +887,7 @@ func (ow *objWriter) Write(b []byte) (int, error) {
 		cur, _ := ow.vol.v.Size()
 		if cur == ow.start + ow.needleSz {
 			if ow.mLat != nil {
-				ow.mLat.Observe(float64(time.Since(ow.timeSt).Milliseconds()))
+				ow.mLat.Observe(time.Since(ow.timeSt).Seconds())
 			}
 			ow.mLat = nil
 			ow.done = true
@@ -1101,7 +936,7 @@ func (ow *objWriter) Close() error {
 	}
 
 	if ow.mLat != nil {
-		ow.mLat.Observe(float64(time.Since(ow.timeSt).Milliseconds()))
+		ow.mLat.Observe(time.Since(ow.timeSt).Seconds())
 	}
 	err := ow.closeFd()
 	if err != nil {
@@ -1117,12 +952,11 @@ func (ow *objWriter) Close() error {
 		// for unbuffered writes just sync on every obj write completion
 		timeSt := time.Now()
 		err = ow.vol.v.Sync()
-		ow.stor.metricsAccountSync(ow.vol.v.Header().Id)
 		if err != nil {
 			ow.stor.metricsAccountSyncError(ow.vol.v.Header().Id, err)
 		} else {
 			if obs := ow.stor.metricsSyncLatencyObserver(ow.vol.v.Header().Id); obs != nil {
-				obs.Observe(float64(time.Since(timeSt).Milliseconds()))
+				obs.Observe(time.Since(timeSt).Seconds())
 			}
 		}
 	}
@@ -1185,7 +1019,6 @@ func (stor *Storage) GetObjectReader(volKey, objKey, off uint64) (io.ReadCloser,
 	if stor.logger != nil {
 		logg = stor.logger.With("needleReader", objKey)
 	}
-	stor.metricsAccountReader(volKey)
 	or := &objReader{
 		vol: vol,
 		fd:  needleFd,
@@ -1205,9 +1038,9 @@ type objReader struct {
 	fd        io.ReadCloser
 	objKey    uint64  // stored for onflight validation
 	logger    *slog.Logger
-	mLat      prom.Observer
-	mRd       prom.Counter // bytes read
-	stor      *Storage // ugly, need only for prometheus error counter
+	mLat      observer
+	mRd       counter // bytes read
+	stor      *Storage // ugly, need only for error metrics
 	timeSt    time.Time
 	closeOnce sync.Once // ensures fd is closed exactly once
 }
@@ -1240,7 +1073,7 @@ func (or *objReader) Read(b []byte) (int, error) {
 	if err != nil {
 		if err == io.EOF {
 			if or.mLat != nil {
-				or.mLat.Observe(float64(time.Since(or.timeSt).Milliseconds()))
+				or.mLat.Observe(time.Since(or.timeSt).Seconds())
 			}
 			or.mLat = nil
 			return n, err
@@ -1262,7 +1095,7 @@ func (or *objReader) Close() error {
 	or.vol.lock.RLock()
 	defer or.vol.lock.RUnlock()
 	if or.mLat != nil {
-		or.mLat.Observe(float64(time.Since(or.timeSt).Milliseconds()))
+		or.mLat.Observe(time.Since(or.timeSt).Seconds())
 	}
 	return or.closeFd()
 }
@@ -1306,64 +1139,19 @@ func (stor *Storage) MarkDeleteObject(ctx context.Context, volKey, objKey, off u
 		stor.metricsAccountDeleteError(volKey, err)
 		return fmt.Errorf("failed to mark obj as deleted: %w", err)
 	}
-	stor.metricsAccountDelete(volKey)
 	if obs := stor.metricsDeleteLatencyObserver(volKey); obs != nil {
-		obs.Observe(float64(time.Since(timeSt).Milliseconds()))
+		obs.Observe(time.Since(timeSt).Seconds())
 	}
 
 	timeSt = time.Now()
 	err = vol.v.Sync()
-	stor.metricsAccountSync(volKey)
 	if err != nil {
 		stor.metricsAccountSyncError(volKey, err)
 		return fmt.Errorf("failed to sync delete marker: %w", err)
 	} else {
 		if obs := stor.metricsSyncLatencyObserver(volKey); obs != nil {
-			obs.Observe(float64(time.Since(timeSt).Milliseconds()))
+			obs.Observe(time.Since(timeSt).Seconds())
 		}
 	}
 	return nil
-}
-
-func NewDefaultStorageMetrics() *models.StorageMetrics {
-	m := &models.StorageMetrics{
-		TotalOps: prom.NewCounterVec(prom.CounterOpts{
-				Subsystem: "storage",
-				Name: "total_ops",
-				Help: "total number of io operations over volumes",
-			}, []string{ "volKey", "io" }),
-		TotalReadBytes: prom.NewCounterVec(prom.CounterOpts{
-				Subsystem: "storage",
-				Name: "read_bytes",
-				Help: "total bytes read from all volumes",
-			}, []string{ "volKey"}),
-		TotalWriteBytes: prom.NewCounterVec(prom.CounterOpts{
-			Subsystem: "storage",
-			Name: "written_bytes",
-			Help: "total bytes written from all volumes",
-		}, []string{ "volKey" }),
-		Errors: prom.NewCounterVec(prom.CounterOpts{
-			Subsystem: "storage",
-			Name: "io_errors",
-			Help: "all errors encountered during read, writes, syncs and deletes",
-		}, []string{ "volKey", "io", "error" }),
-		Sizes: prom.NewGaugeVec(prom.GaugeOpts{
-			Subsystem: "storage",
-			Name: "vol_sizes",
-			Help: "volume sizes current value",
-		}, []string{ "volKey" }),
-		Compaction: prom.NewGaugeVec(prom.GaugeOpts{
-			Subsystem: "storage",
-			Name: "compaction",
-			Help: "0-1 table indexed by <volId> and compation direction (\"from\" and \"to\")",
-		}, []string{ "volKey", "direction" }),
-	}
-	buckets := prom.ExponentialBuckets(0.1, 1.2, 60)
-	m.Latencies = prom.NewHistogramVec(prom.HistogramOpts{
-		Subsystem: "storage",
-		Name: "io_latency",
-		Help: "latencies of read, writes, syncs and deletes, if there was no io errors",
-		Buckets: buckets,
-	}, []string{ "volKey", "io" })
-	return m
 }

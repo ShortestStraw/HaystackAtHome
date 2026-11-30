@@ -7,6 +7,8 @@ import (
 	"HaystackAtHome/internal/ss/server"
 	"HaystackAtHome/internal/ss/service"
 	"HaystackAtHome/internal/ss/storage"
+
+	"go.opentelemetry.io/otel"
 	"context"
 	"fmt"
 	"log/slog"
@@ -53,11 +55,12 @@ func FromConfig(ctx context.Context, logger *slog.Logger, cfg *conf.Config) (*Ap
 	opts = append(opts, storage.WithLogger(logger.With("storage", cfg.Storage.RootDir)))
 	opts = append(opts, storage.WithFatalReporter(rep))
 
-	storageMetrics := storage.NewDefaultStorageMetrics()
-	if cfg.Server.PromAddr != "" {
-		opts = append(opts, storage.WithMetrics(storageMetrics))
-		logger.Info("Using storage metrics reporting")
+	// OpenTelemetry instruments of the global meter provider (no-op unless telemetry export is set up)
+	storageMetrics, err := storage.NewStorageMetrics(otel.Meter("HaystackAtHome/ss"))
+	if err != nil {
+		return nil, err
 	}
+	opts = append(opts, storage.WithMetrics(storageMetrics))
 
 	stor, err := storage.Open(ctx, cfg.Storage.RootDir, opts...)
 	if err != nil {

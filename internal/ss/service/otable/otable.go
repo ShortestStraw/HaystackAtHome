@@ -127,6 +127,23 @@ func (ot *OTable) CurrentSize(volKey uint64) uint64 {
 	return vi.currentSize()
 }
 
+// Counts returns numbers of live and soft-deleted indexed objects of a volume.
+// It walks the volume map, which is cheap enough for periodic metrics collection.
+func (ot *OTable) Counts(volKey uint64) (live, deleted int) {
+	vi, ok := ot.vols[volKey]
+	if !ok {
+		return 0, 0
+	}
+	for _, oi := range vi.m {
+		if oi.Flags.Deleted {
+			deleted++
+		} else {
+			live++
+		}
+	}
+	return live, deleted
+}
+
 // DeletedSize returns data bytes of soft-deleted objects of a volume (0 if not found).
 func (ot *OTable) DeletedSize(volKey uint64) uint64 {
 	vi, ok := ot.vols[volKey]

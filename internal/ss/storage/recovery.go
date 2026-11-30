@@ -224,6 +224,7 @@ func (stor *Storage) recoverVolume(ctx context.Context, v *volume.Volume) (*volS
 		if err := v.Truncate(scan.validEnd); err != nil {
 			return nil, fmt.Errorf("failed to truncate torn tail of volume '%s': %w", stor.volPath(v.Header().Id), err)
 		}
+		stor.metricsRecoveryDiscarded(v.Header().Id, size-scan.validEnd)
 	}
 	return scan, nil
 }

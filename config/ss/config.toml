@@ -8,8 +8,8 @@ log_path = "/var/log/haystack/ss.log"
 # address: host:port for the gRPC listener.
 address = "127.0.0.1:55533"
 
-# prometheus: host:port for /metrics http endpoint. If not specified then metrics are not exported
-prometheus = "127.0.0.1:55555"
+# http: host:port for /healthz and /readyz probes. If not specified probes are off
+http = "127.0.0.1:55555"
 
 [service]
 # vol_num: number of volumes to work with. Can be increase on restart, but must be descrease to prevent data loss

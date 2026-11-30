@@ -1,12 +1,12 @@
 package storage
 
 import (
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"HaystackAtHome/internal/ss/models"
 	"bytes"
 	"context"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"sync"
 	"testing"
@@ -14,8 +14,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
-	prom "github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 const (
@@ -44,25 +42,15 @@ func testOpen(t *testing.T, want error, opts... Option) {
 	}
 }
 
-func addMetrics(reg prom.Registerer) *models.StorageMetrics {
-	m := NewDefaultStorageMetrics()
-	reg.MustRegister(m.TotalOps)
-	reg.MustRegister(m.TotalReadBytes)
-	reg.MustRegister(m.TotalWriteBytes)
-	reg.MustRegister(m.Errors)
-	reg.MustRegister(m.Latencies)
-	reg.MustRegister(m.Compaction)
-	reg.MustRegister(m.Sizes)
-	return m
-}
-
-func testPromServer(t *testing.T) *models.StorageMetrics {
+// testMetrics creates storage instruments on an SDK meter provider with a manual
+// reader, so tests exercise real instruments without exporting anything.
+func testMetrics(t *testing.T) *models.StorageMetrics {
 	t.Helper()
-	reg := prom.NewRegistry()
-	m := addMetrics(reg)
-	http.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
-  go func() { http.ListenAndServe(":8080", nil) }()
-	
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader()))
+	m, err := NewStorageMetrics(mp.Meter("storage-test"))
+	if err != nil {
+		t.Fatalf("NewStorageMetrics: %v", err)
+	}
 	return m
 }
 
@@ -76,7 +64,7 @@ func TestInit(t *testing.T) {
 	// checksum
 	testOpen(t, nil, WithObjectChecksumming())
 	// metrics
-	testOpen(t, nil, WithMetrics(NewDefaultStorageMetrics()))
+	testOpen(t, nil, WithMetrics(testMetrics(t)))
 }
 
 func TestOpenExisting(t *testing.T) {
@@ -152,7 +140,7 @@ func TestVolumeAPI(t *testing.T) {
 	os.Mkdir(root, 0o777)
 	defer os.RemoveAll(root)
 
-	m := testPromServer(t)
+	m := testMetrics(t)
 
 	stor, err := Open(openCtx, root,
 		WithLogger(slog.Default().With("root", root)),

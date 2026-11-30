@@ -4,7 +4,7 @@ import (
 	"context"
 	"io"
 
-	prom "github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/metric"
 )
 
 type ReadAtCloser interface {
@@ -92,18 +92,15 @@ type Compaction interface {
 	Abort() error
 }
 
+// StorageMetrics are OpenTelemetry instruments of storage. Names, units and
+// attributes are described in SEMCONV.md (haystack.volume.*, haystack.object.*).
 type StorageMetrics struct {
-	TotalOps         *prom.CounterVec // labels: {<volumeKey>, [read|write|delete|datasync]} count
-
-	TotalReadBytes   *prom.CounterVec // labels: {<volumeKey>} in bytes 
-	TotalWriteBytes  *prom.CounterVec // labels: {<volumeKey>} in bytes 
-
-	Errors           *prom.CounterVec // labels: {<volumeKey>, [read|write|delete|datasync], <error>}
-
-	Latencies        *prom.HistogramVec // labels: {<volumeKey>, [read|write|delete|datasync]} in ms
-	Sizes            *prom.GaugeVec // labels: {<volumeKey>} in bytes
-
-	Compaction       *prom.GaugeVec // 0-1 state; labels: {<volumeKey>, [from|to]}
+	IODuration         metric.Float64Histogram // haystack.volume.io.duration, s; {volume.id, io.operation}
+	IO                 metric.Int64Counter     // haystack.volume.io, By; {volume.id, disk.io.direction}
+	IOErrors           metric.Int64Counter     // haystack.volume.io.errors, {error}; {volume.id, io.operation, error.type}
+	AbortedWrites      metric.Int64Counter     // haystack.object.write.aborted, {object}; {volume.id}
+	RecoveryDiscarded  metric.Int64Counter     // haystack.volume.recovery.discarded, By; {volume.id}
+	CompactionProgress metric.Float64Gauge     // haystack.compaction.progress, 1; {volume.id}
 }
 /*
 Storage provides abstraction to work with storage as a set of opened volumes.

@@ -80,17 +80,7 @@ func (stor *Storage) removeCompactionLeftovers(entries []fs.DirEntry) error {
 	return nil
 }
 
-func (stor *Storage) metricsCompactionProgress(volKey uint64, progress float64) {
-	if stor.metrics != nil && stor.metrics.Compaction != nil {
-		stor.metrics.Compaction.WithLabelValues(stor.volPath(volKey), "from").Set(progress)
-	}
-}
 
-func (stor *Storage) metricsCompactionDone(volKey uint64) {
-	if stor.metrics != nil && stor.metrics.Compaction != nil {
-		stor.metrics.Compaction.DeleteLabelValues(stor.volPath(volKey), "from")
-	}
-}
 
 // lockedReader is a source volume reader taking the volCtx read lock around every
 // ReadAt, as objReader does, so it never overlaps with operations that need the
@@ -320,7 +310,7 @@ func (c *compaction) Commit(ctx context.Context, isStillLive func(models.Relocat
 	c.vol.scan = nil
 	c.vol.compacting = false
 	c.done = true
-	stor.metricsAddVol(c.volKey, newSize)
+
 	stor.metricsCompactionDone(c.volKey)
 
 	// 5. the old file is unlinked, close it when in-flight readers release it

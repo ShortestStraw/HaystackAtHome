@@ -1,0 +1,179 @@
+# Grafana-managed alert rules: SLO violations of HaystackAtHome services.
+# SLOs are described in doc/observability.md.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: haystack-slo
+    folder: HaystackAtHome
+    interval: 30s
+    rules:
+      - uid: gw-availability-slo
+        title: Gateway availability SLO violated
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # share of photo API requests answered with 5xx over 5 minutes
+              expr: >-
+                (sum(rate(http_server_request_duration_seconds_count{service_name="haystack-gw", http_response_status_code=~"5.."}[5m])) or vector(0)) / sum(rate(http_server_request_duration_seconds_count{service_name="haystack-gw"}[5m]))
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0.01]}
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+          service_name: haystack-gw
+          slo: availability
+        annotations:
+          summary: More than 1% of photo API requests fail with 5xx (SLO 99% over 5m)
+          description: '5xx ratio over the last 5 minutes is {{ humanizePercentage $values.A.Value }}.'
+          runbook_url: https://github.com/ShortestStraw/HaystackAtHome/blob/main/doc/observability.md#runbook
+          dashboard_url: http://localhost:3000/d/haystack-gw
+
+      - uid: gw-latency-slo
+        title: Gateway latency SLO violated
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # share of requests slower than 250 ms over 5 minutes
+              expr: >-
+                1 - sum(rate(http_server_request_duration_seconds_bucket{service_name="haystack-gw", le="0.25"}[5m])) / sum(rate(http_server_request_duration_seconds_count{service_name="haystack-gw"}[5m]))
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0.05]}
+        for: 2m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          service_name: haystack-gw
+          slo: latency
+        annotations:
+          summary: More than 5% of photo API requests are slower than 250 ms (SLO 95% over 5m)
+          description: 'Slow request share over the last 5 minutes is {{ humanizePercentage $values.A.Value }}.'
+          runbook_url: https://github.com/ShortestStraw/HaystackAtHome/blob/main/doc/observability.md#runbook
+          dashboard_url: http://localhost:3000/d/haystack-gw
+
+      - uid: gw-error-budget-fast-burn
+        title: Gateway error budget fast burn
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 3600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # multi-window burn rate: both 5m and 1h windows burn the 1% budget 14.4x faster than allowed
+              expr: >-
+                ((sum(rate(http_server_request_duration_seconds_count{service_name="haystack-gw", http_response_status_code=~"5.."}[5m])) or vector(0)) / sum(rate(http_server_request_duration_seconds_count{service_name="haystack-gw"}[5m])) / 0.01 > 14.4) and ((sum(rate(http_server_request_duration_seconds_count{service_name="haystack-gw", http_response_status_code=~"5.."}[1h])) or vector(0)) / sum(rate(http_server_request_duration_seconds_count{service_name="haystack-gw"}[1h])) / 0.01 > 14.4)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+        for: 0s
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+          service_name: haystack-gw
+          slo: availability
+        annotations:
+          summary: Gateway spends its error budget more than 14.4x faster than allowed (5m and 1h windows)
+          description: 'Burn rate over 5 minutes is {{ printf "%.1f" $values.A.Value }}x.'
+          runbook_url: https://github.com/ShortestStraw/HaystackAtHome/blob/main/doc/observability.md#runbook
+          dashboard_url: http://localhost:3000/d/haystack-gw
+
+      - uid: ss-availability-slo
+        title: Storage node availability SLO violated
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # share of gRPC calls with server-side error status per storage node over 5 minutes
+              expr: >-
+                (sum by (service_instance_id) (rate(rpc_server_call_duration_seconds_count{service_name="haystack-ss", rpc_response_status_code=~"UNKNOWN|INTERNAL|UNAVAILABLE|DATA_LOSS|DEADLINE_EXCEEDED|UNIMPLEMENTED"}[5m])) or sum by (service_instance_id) (rate(rpc_server_call_duration_seconds_count{service_name="haystack-ss"}[5m])) * 0) / sum by (service_instance_id) (rate(rpc_server_call_duration_seconds_count{service_name="haystack-ss"}[5m]))
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0.005]}
+        for: 1m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: critical
+          service_name: haystack-ss
+          slo: availability
+        annotations:
+          summary: 'Storage node {{ $labels.service_instance_id }}: more than 0.5% of gRPC calls fail (SLO 99.5% over 5m)'
+          description: 'Server error ratio over the last 5 minutes is {{ humanizePercentage $values.A.Value }}.'
+          runbook_url: https://github.com/ShortestStraw/HaystackAtHome/blob/main/doc/observability.md#runbook
+          dashboard_url: http://localhost:3000/d/haystack-ss
+
+      - uid: ss-volume-space
+        title: Storage node volumes nearly full
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # used share of all volumes of a storage node
+              expr: >-
+                sum by (service_instance_id) (haystack_volume_usage_bytes{service_name="haystack-ss", haystack_volume_state="used"}) / sum by (service_instance_id) (haystack_volume_limit_bytes{service_name="haystack-ss"})
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: {type: gt, params: [0.9]}
+        for: 5m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: warning
+          service_name: haystack-ss
+          slo: saturation
+        annotations:
+          summary: 'Storage node {{ $labels.service_instance_id }}: volumes are {{ humanizePercentage $values.A.Value }} full'
+          description: Uploads will fail with no free space soon. Compaction reclaims only deleted photos; add volumes or nodes.
+          runbook_url: https://github.com/ShortestStraw/HaystackAtHome/blob/main/doc/observability.md#runbook
+          dashboard_url: http://localhost:3000/d/haystack-ss

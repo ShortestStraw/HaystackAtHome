@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync/atomic"
 
 	"HaystackAtHome/internal/ss/fatal"
 	"HaystackAtHome/internal/ss/models"
 	"HaystackAtHome/internal/transport"
 
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 )
@@ -23,6 +25,7 @@ type Server struct {
 	logg  *slog.Logger
 	gs    *grpc.Server
 	fatal *fatal.Reporter
+	ready atomic.Bool // see probeHandler
 }
 
 // New creates gRPC server. Panics in request handlers are recovered and
@@ -42,6 +45,8 @@ func New(cfg Config, svc models.Service, logg *slog.Logger, rep *fatal.Reporter)
 	}
 	s.gs = grpc.NewServer(
 		grpc.StatsHandler(&connLogger{log: logg}),
+		// server spans and rpc.server.* metrics with OpenTelemetry RPC semantic conventions
+		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.ChainUnaryInterceptor(s.recoverUnary),
 		grpc.ChainStreamInterceptor(s.recoverStream),
 	)
@@ -79,8 +84,16 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		return fmt.Errorf("listen %s: %w", s.cfg.Addr, err)
 	}
 
+	stopProbes, err := s.startProbes()
+	if err != nil {
+		_ = lis.Close()
+		return fmt.Errorf("listen probes %s: %w", s.cfg.HTTPAddr, err)
+	}
+	defer stopProbes()
+
 	s.fatal.Go("gRPC server stop", func() {
 		<-ctx.Done()
+		s.ready.Store(false) // readiness goes down before draining requests
 		s.gs.GracefulStop()
 	})
 
@@ -89,5 +102,6 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	}
 
 	// Serve returns nil after GracefulStop; any other return is a real error.
+	s.ready.Store(ctx.Err() == nil)
 	return s.gs.Serve(lis)
 }

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"HaystackAtHome/internal/ss/models"
 	"context"
 	"fmt"
@@ -53,6 +54,36 @@ func (p compactionPolicy) validate() error {
 // CompactVolume reclaims space of deleted objects of volume @volKey, see package
 // comment in this file. Returns ErrExists if another compaction is running.
 func (s *Service) CompactVolume(ctx context.Context, volKey uint64) error {
+	start := time.Now()
+	before := s.volumeUsed(ctx, volKey)
+	err := s.compactVolume(ctx, volKey)
+	// precondition rejections are not compaction runs
+	if errors.Is(err, &models.ErrExists{}) || errors.Is(err, &models.ErrNotFound{}) || errors.Is(err, &models.ErrInvalidParams{}) {
+		return err
+	}
+	var reclaimed uint64
+	if after := s.volumeUsed(ctx, volKey); err == nil && after < before {
+		reclaimed = before - after
+	}
+	s.recordCompaction(ctx, volKey, start, reclaimed, err)
+	return err
+}
+
+// volumeUsed returns used bytes of a volume, 0 if unknown.
+func (s *Service) volumeUsed(ctx context.Context, volKey uint64) uint64 {
+	vols, err := s.stor.ListVolumes(ctx)
+	if err != nil {
+		return 0
+	}
+	for _, v := range vols {
+		if v.Key == volKey {
+			return v.Space.Used
+		}
+	}
+	return 0
+}
+
+func (s *Service) compactVolume(ctx context.Context, volKey uint64) error {
 	if !s.compactMu.TryLock() {
 		return models.NewErrExists("another compaction is in progress")
 	}

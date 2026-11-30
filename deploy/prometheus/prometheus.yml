@@ -1,0 +1,26 @@
+# Prometheus: metrics arrive pushed from the OpenTelemetry Collector through the
+# native OTLP receiver (--web.enable-otlp-receiver) and from Tempo metrics
+# generator through remote write (--web.enable-remote-write-receiver).
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+otlp:
+  # resource attributes promoted to labels of every series (job = service.namespace/service.name,
+  # instance = service.instance.id are set by Prometheus itself, the rest is in target_info)
+  promote_resource_attributes:
+    - service.name
+    - service.namespace
+    - service.instance.id
+    - deployment.environment.name
+  keep_identifying_resource_attributes: true
+
+storage:
+  tsdb:
+    # OTLP pushes from several SDKs/batches can arrive slightly out of order
+    out_of_order_time_window: 30m
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

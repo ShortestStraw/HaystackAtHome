@@ -1,0 +1,63 @@
+# OpenTelemetry Collector: single OTLP gateway for all HaystackAtHome telemetry.
+#   traces  -> Grafana Tempo (OTLP/gRPC)
+#   metrics -> Prometheus native OTLP receiver (OTLP/HTTP)
+#   logs    -> Grafana Loki native OTLP endpoint (OTLP/HTTP)
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  batch:
+    send_batch_size: 1024
+    timeout: 2s
+  # deployment environment for every signal (OpenTelemetry semconv resource attribute)
+  resource/env:
+    attributes:
+      - key: deployment.environment.name
+        value: local-compose
+        action: upsert
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+  otlphttp/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+    tls:
+      insecure: true
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+    tls:
+      insecure: true
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/env, batch]
+      exporters: [otlp/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/env, batch]
+      exporters: [otlphttp/prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/env, batch]
+      exporters: [otlphttp/loki]
+  telemetry:
+    logs:
+      level: info

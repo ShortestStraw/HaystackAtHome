@@ -1,0 +1,50 @@
+# Grafana Loki, single binary with filesystem storage and native OTLP ingestion.
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  log_level: info
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  # OTLP log attributes and trace_id/span_id are kept as structured metadata
+  allow_structured_metadata: true
+  volume_enabled: true
+  retention_period: 72h
+  otlp_config:
+    resource_attributes:
+      attributes_config:
+        # index labels on top of Loki defaults (service.name, service.namespace, service.instance.id, ...)
+        - action: index_label
+          attributes:
+            - deployment.environment.name
+
+pattern_ingester:
+  enabled: true
+
+ruler:
+  alertmanager_url: http://localhost:9093
+
+analytics:
+  reporting_enabled: false

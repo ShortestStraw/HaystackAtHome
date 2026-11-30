@@ -52,7 +52,7 @@ func makeConfig(t *testing.T, storRoot string, addr string) *conf.Config { //nol
 	}
 	cfg.Server = serverconf.Config{
 		Addr:     addr,
-		PromAddr: "",
+		HTTPAddr: "",
 	}
 	cfg.LogLevel = 0 // Error — keep test output clean
 	return &cfg
